@@ -70,6 +70,7 @@ export function parseListPanes(output: string): TmuxPaneInfo[] {
         paneCurrentCommand = "",
         paneTitle = "",
         paneDeadSignal = "",
+        panePid = "",
       ] = line.split(TMUX_FIELD_SEPARATOR);
       const parsedStatus = parseOptionalNumber(paneDeadStatus);
       const exitCode = parsedStatus ?? resolveSignalExitCode(paneDeadSignal) ?? undefined;
@@ -77,6 +78,7 @@ export function parseListPanes(output: string): TmuxPaneInfo[] {
         windowId,
         windowName,
         paneId,
+        panePid: parseOptionalNumber(panePid),
         dead: parseBooleanFlag(paneDead),
         exitCode,
         currentCommand: paneCurrentCommand || undefined,
