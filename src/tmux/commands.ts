@@ -102,6 +102,7 @@ export async function tmuxListPanes(sessionName: string): Promise<TmuxPaneInfo[]
       "#{pane_current_command}",
       "#{pane_title}",
       "#{pane_dead_signal}",
+      "#{pane_pid}",
     ].join(TMUX_FIELD_SEPARATOR),
   ]);
   if (result.code !== 0) return [];

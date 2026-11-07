@@ -189,6 +189,7 @@ Notification behavior:
 |--------|---------|
 | Install dependencies | `npm install` |
 | Run checks/tests | `npm run check` |
+| Run real Pi RPC + tmux integration (local model fixture) | `npm run check:pi-integration` |
 | Inspect package metadata | `node -e "console.log(require('./package.json'))"` *(CommonJS shells only; package itself is ESM)* |
 | Start or rerun a task | `pi-tmux-task-run <task-name> -- <command>` inside Pi with injected `PI_TMUX_SESSION` |
 
