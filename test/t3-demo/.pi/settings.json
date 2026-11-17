@@ -1,0 +1,11 @@
+{
+  "packages": [
+    {
+      "source": "git:github.com/ttttmr/pi-tmux-task",
+      "autoload": false,
+      "extensions": ["-src/index.ts"],
+      "skills": ["-skills/tmux-task-manager/SKILL.md"]
+    },
+    "../../.."
+  ]
+}

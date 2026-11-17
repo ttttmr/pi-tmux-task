@@ -131,6 +131,8 @@ npm run check
 
 Pi 直接加载 TypeScript extension source，没有单独 build 步骤。
 
+测试 T3 状态展示时，单独打开 `test/t3-demo` 工作目录即可，不需要修改正常项目或用户配置。操作步骤见 [Manual T3 status test](docs/t3-testing.md)。
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

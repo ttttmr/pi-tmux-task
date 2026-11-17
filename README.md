@@ -131,6 +131,8 @@ npm run check
 
 Pi loads the TypeScript extension source directly; there is no separate build step.
 
+For an opt-in T3 status test without changing your normal project or user configuration, open the dedicated `test/t3-demo` workspace. See [Manual T3 status test](docs/t3-testing.md).
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
