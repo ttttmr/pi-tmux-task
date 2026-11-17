@@ -210,7 +210,7 @@ After every snapshot, `handleActiveSnapshot(...)`:
 2. diffs the previous and current snapshots; for a task that rings and exits in the same snapshot, semantic event order is `notify` then `exited`;
 3. stores the current snapshot as the next baseline;
 4. dedupes repeated input events;
-5. updates `ctx.ui.setStatus("tmux-task", ...)`: TUI uses compact total/running/failed counts; RPC uses plain-text counts for each detailed task state, as displayed by T3 Code in its Pi extension status area; both hide empty or missing task sessions. In TUI, a compatible footer emits `tmux-task:open-panel` through `pi.events` on click, and `Alt+T` also opens the task panel;
+5. updates `ctx.ui.setStatus("tmux-task", ...)`: TUI uses compact total/running/failed counts; RPC uses attention-first plain-text counts with parentheses/commas for mixed states and a compact count/label for a single state; `input?` requires the stable input-notification map, bells stay events, and successful exits read `succeeded`, as displayed by T3 Code in its Pi extension status area; both hide empty or missing task sessions. In TUI, a compatible footer emits `tmux-task:open-panel` through `pi.events` on click, and `Alt+T` also opens the task panel;
 6. chooses UI notice or conversation message.
 
 Delivery matrix:

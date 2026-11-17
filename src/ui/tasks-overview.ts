@@ -12,6 +12,15 @@ const taskStatusStyles = {
   unknown: { label: "unknown", color: "dim" },
 } as const;
 
+const rpcTaskStatusLabels = {
+  input: "input?",
+  failed: "failed",
+  unknown: "unknown",
+  running: "running",
+  done: "succeeded",
+  exited: "exited (code unknown)",
+} as const;
+
 /** Classifies detailed task status for the panel; dead panes take precedence over old output. */
 export function getTmuxTaskStatus(task: TmuxTaskSnapshot): keyof typeof taskStatusStyles {
   if (!task.paneStateKnown) return "unknown";
@@ -46,9 +55,30 @@ export function formatTmuxTaskSummary(tasks: TmuxTaskSnapshot[], theme?: Theme):
   return parts.join(" · ");
 }
 
-/** Formats plain-text RPC task status without terminal colors; an empty task list hides the status. */
-export function formatTmuxTasksRpcOverview(tasks: TmuxTaskSnapshot[]): string | undefined {
-  return tasks.length > 0 ? formatTmuxTaskSummary(tasks) : undefined;
+/** Formats RPC task counts; only prompts confirmed by input events appear as input?, and bells remain events. */
+export function formatTmuxTasksRpcOverview(
+  tasks: TmuxTaskSnapshot[],
+  stableInputPrompts: ReadonlyMap<string, string> = new Map(),
+): string | undefined {
+  if (tasks.length === 0) return undefined;
+
+  const counts = new Map<keyof typeof rpcTaskStatusLabels, number>();
+  for (const task of tasks) {
+    let status = getTmuxTaskStatus(task);
+    if (status === "notify" || (status === "input" && (
+      !task.paneId || stableInputPrompts.get(task.windowId) !== extractInputPrompt(task.outputPreview)
+    ))) status = "running";
+    counts.set(status, (counts.get(status) ?? 0) + 1);
+  }
+
+  const parts: string[] = [];
+  for (const status of Object.keys(rpcTaskStatusLabels) as Array<keyof typeof rpcTaskStatusLabels>) {
+    const count = counts.get(status);
+    if (count) parts.push(`${count} ${rpcTaskStatusLabels[status]}`);
+  }
+  return parts.length === 1
+    ? `tmux: ${parts[0]}`
+    : `tmux: ${tasks.length} tasks (${parts.join(", ")})`;
 }
 
 /** Formats nonzero footer counts; base text matches the dim usage row and an empty task list hides the status. */

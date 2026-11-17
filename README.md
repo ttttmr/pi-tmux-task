@@ -66,10 +66,10 @@ The original footer status area shows `tmux:5-3-1`. The fields are total-running
 When Pi runs in RPC mode, the extension publishes plain-text task counts instead of the compact terminal format. T3 Code 0.1.10 displays them in its Pi extension status area, for example:
 
 ```text
-Pi · tmux: 5 tasks · 2 running · 1 input · 1 done · 1 failed
+Pi · tmux: 5 tasks (1 input?, 1 failed, 2 running, 1 succeeded)
 ```
 
-Counts update on each snapshot, including while the conversation is idle. Only nonzero counts appear. Each task is counted once as `running`, `input` (a recognized input prompt), `notify` (a live task with a recorded bell), `done` (exit 0), `failed` (a confirmed nonzero exit), `exited` (exit code unavailable), or `unknown` (pane state not yet confirmed). An empty task list or missing tmux session clears the status. This integration only adds status text, not a T3 task panel or native task cards. The terminal footer and task panel remain available in Pi TUI mode.
+Counts update on each snapshot, including while the conversation is idle. Each tmux window counts as one task, including completed windows until they are removed; these are not historical execution totals. Only nonzero counts appear, in this order: `input?` (a suspected input wait confirmed by the same stable-prompt logic as input notifications), `failed` (a confirmed nonzero exit), `unknown` (pane state not yet confirmed), `running` (a live task without a confirmed input hint), `succeeded` (exit 0, not a verified business outcome), and `exited (code unknown)` (confirmed exit without an exit code). The counts are mutually exclusive and add up to the total. Mixed states use parentheses and commas; a single state omits the redundant total, for example `tmux: 2 running` or `tmux: 3 succeeded`. Terminal bells remain event notifications, not a separate task state or unread count. An empty task list or missing tmux session clears the status. This integration only adds status text, not a T3 task panel or native task cards. The terminal footer and task panel remain unchanged in Pi TUI mode.
 
 ### Task commands (Pi TUI)
 

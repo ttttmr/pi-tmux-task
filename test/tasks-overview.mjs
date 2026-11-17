@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import { visibleWidth } from '@earendil-works/pi-tui';
 import { FooterComponent, initTheme } from '@earendil-works/pi-coding-agent';
 import extension from '../src/index.ts';
+import { diffTmuxSnapshots, filterRepeatedInputEvents } from '../src/tmux/events.ts';
 import { formatTmuxTasksOverview, formatTmuxTasksRpcOverview, formatTmuxTaskSummary, getTmuxTaskStatus } from '../src/ui/tasks-overview.ts';
 
 const theme = { fg: (_color, text) => text, bg: (_color, text) => text, bold: (text) => text };
-const task = (overrides = {}) => ({ windowId: '@1', windowName: 'task', paneStateKnown: true, dead: false, bell: false, ...overrides });
+const task = (overrides = {}) => ({ windowId: '@1', windowName: 'task', paneId: '%1', paneStateKnown: true, dead: false, bell: false, ...overrides });
 const tasks = [
   task(),
   task({ outputPreview: 'Proceed? [y/N]', bell: true }),
@@ -15,25 +16,51 @@ const tasks = [
   task({ dead: true, exitCode: 1 }),
   task({ dead: true }),
   task({ paneStateKnown: false, outputPreview: 'Proceed? [y/N]', bell: true }),
-];
+].map((value, index) => ({ ...value, windowId: `@${index + 1}`, paneId: `%${index + 1}` }));
+const stableInputPrompts = new Map([[tasks[1].windowId, 'Proceed? [y/N]']]);
+const mixedRpcOverview = 'tmux: 8 tasks (1 input?, 1 failed, 1 unknown, 3 running, 1 succeeded, 1 exited (code unknown))';
 assert.deepEqual(tasks.map(getTmuxTaskStatus), ['running', 'input', 'notify', 'notify', 'done', 'failed', 'exited', 'unknown']);
 assert.equal(formatTmuxTaskSummary(tasks), 'tmux: 8 tasks · 1 running · 1 input · 2 notify · 1 done · 1 failed · 1 exited · 1 unknown');
 assert.equal(formatTmuxTaskSummary([]), 'tmux: 0 tasks');
-assert.equal(formatTmuxTasksRpcOverview(tasks), 'tmux: 8 tasks · 1 running · 1 input · 2 notify · 1 done · 1 failed · 1 exited · 1 unknown');
+assert.equal(formatTmuxTasksRpcOverview(tasks, stableInputPrompts), mixedRpcOverview);
 assert.equal(formatTmuxTasksRpcOverview([]), undefined, 'RPC must hide an empty task list');
 for (const [overrides, label] of [
   [{}, 'running'],
-  [{ outputPreview: 'Proceed? [y/N]' }, 'input'],
-  [{ bell: true }, 'notify'],
-  [{ dead: true, exitCode: 0, outputPreview: 'Proceed? [y/N]', bell: true }, 'done'],
+  [{ outputPreview: 'Proceed? [y/N]' }, 'input?'],
+  [{ bell: true }, 'running'],
+  [{ bellCount: 2 }, 'running'],
+  [{ dead: true, exitCode: 0, outputPreview: 'Proceed? [y/N]', bell: true }, 'succeeded'],
   [{ dead: true, exitCode: 1 }, 'failed'],
-  [{ dead: true }, 'exited'],
+  [{ dead: true }, 'exited (code unknown)'],
   [{ paneStateKnown: false, dead: true, exitCode: 1 }, 'unknown'],
 ]) {
-  const overview = formatTmuxTasksRpcOverview([task(overrides)]);
-  assert.equal(overview, `tmux: 1 task · 1 ${label}`, 'RPC status labels must be explicit and mutually exclusive');
+  const prompts = new Map([['@1', 'Proceed? [y/N]']]);
+  const overview = formatTmuxTasksRpcOverview([task(overrides)], prompts);
+  assert.equal(overview, `tmux: 1 ${label}`, 'RPC must omit redundant totals for a single status');
+  const sameStateTasks = [task(overrides), task({ ...overrides, windowId: '@2' })];
+  const sameStatePrompts = new Map([...prompts, ['@2', 'Proceed? [y/N]']]);
+  assert.equal(formatTmuxTasksRpcOverview(sameStateTasks, sameStatePrompts), `tmux: 2 ${label}`);
   assert.doesNotMatch(overview, /\x1b/, 'RPC status must not contain terminal colors');
 }
+assert.equal(formatTmuxTasksRpcOverview([task(), task({ dead: true, exitCode: 1 }), task({ dead: true, exitCode: 0 })]), 'tmux: 3 tasks (1 failed, 1 running, 1 succeeded)');
+
+// RPC input hints use the same stable-prompt evidence as input notifications.
+const inputTask = task({ outputPreview: 'Proceed? [y/N]', bellCount: 4 });
+const inputSnapshot = { sessionName: 'rpc-input-test', exists: true, tasks: [inputTask], capturedAt: 1 };
+const observeInput = (previous, current, notified = new Map()) => filterRepeatedInputEvents(diffTmuxSnapshots(previous, current), current, notified).nextNotifiedInputs;
+assert.equal(formatTmuxTasksRpcOverview([inputTask]), 'tmux: 1 running', 'one prompt-like snapshot is not evidence of waiting');
+const firstInputPrompts = observeInput(undefined, inputSnapshot);
+assert.equal(formatTmuxTasksRpcOverview([inputTask], firstInputPrompts), 'tmux: 1 running');
+const confirmedInputPrompts = observeInput(inputSnapshot, { ...inputSnapshot, capturedAt: 2 }, firstInputPrompts);
+assert.equal(formatTmuxTasksRpcOverview([inputTask], confirmedInputPrompts), 'tmux: 1 input?');
+const changedSnapshot = { ...inputSnapshot, tasks: [{ ...inputTask, outputPreview: 'Choose a target:' }] };
+const changedInputPrompts = observeInput(inputSnapshot, changedSnapshot, confirmedInputPrompts);
+assert.equal(formatTmuxTasksRpcOverview(changedSnapshot.tasks, changedInputPrompts), 'tmux: 1 running', 'a new prompt must be confirmed again');
+assert.equal(formatTmuxTasksRpcOverview(changedSnapshot.tasks, confirmedInputPrompts), 'tmux: 1 running', 'stale confirmation must not match a new prompt');
+const resumedSnapshot = { ...inputSnapshot, tasks: [{ ...inputTask, outputPreview: 'Working again' }] };
+assert.equal(observeInput(inputSnapshot, resumedSnapshot, confirmedInputPrompts).size, 0, 'resumed work clears input confirmation');
+assert.equal(formatTmuxTasksRpcOverview(resumedSnapshot.tasks, confirmedInputPrompts), 'tmux: 1 running', 'old bells do not hide resumed work');
+assert.equal(formatTmuxTasksRpcOverview([{ ...inputTask, paneId: undefined }], confirmedInputPrompts), 'tmux: 1 running', 'input hints require a known live pane');
 assert.equal(formatTmuxTasksOverview(tasks, theme), 'tmux:8-5-1');
 assert.equal(formatTmuxTasksOverview(tasks), 'tmux:8-5-1');
 assert.equal(formatTmuxTasksOverview([], theme), undefined);
@@ -156,10 +183,11 @@ Object.defineProperty(rpcCtx.ui, 'theme', { get: () => assert.fail('RPC must not
 session.previousSnapshot = { ...snapshot, exists: false, tasks: [] };
 const startedRpcEvent = { toolName: 'bash', isError: false, content: [{ type: 'text', text: `session=${sessionName}\nwindow_id=@9\ntask=rpc-task\n` }] };
 await handlers.get('tool_result')(startedRpcEvent, rpcCtx);
-assert.equal(statuses.get('tmux-task'), 'tmux: 1 task · 1 unknown', 'a newly launched RPC task is unconfirmed, not known running');
+assert.equal(statuses.get('tmux-task'), 'tmux: 1 unknown', 'a newly launched RPC task is unconfirmed, not known running');
 session.previousSnapshot = { ...snapshot, tasks: tasks.slice(0, -1) };
+session.notifiedInputs = stableInputPrompts;
 await handlers.get('tool_result')(startedRpcEvent, rpcCtx);
-assert.equal(statuses.get('tmux-task'), 'tmux: 8 tasks · 1 running · 1 input · 2 notify · 1 done · 1 failed · 1 exited · 1 unknown');
+assert.equal(statuses.get('tmux-task'), mixedRpcOverview);
 assert.equal(panelCount, 2, 'RPC status updates must not open a task panel');
 await handlers.get('session_shutdown')({ reason: 'reload' }, rpcCtx);
 assert.equal(statuses.has('tmux-task'), false, 'RPC shutdown must clear the task status');

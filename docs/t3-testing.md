@@ -37,10 +37,10 @@ notifications are expected and do not require restarting or changing tasks.
 After the next snapshots, the Pi extension status area should show:
 
 ```text
-Pi · tmux: 5 tasks · 1 running · 1 input · 1 notify · 1 done · 1 failed
+Pi · tmux: 5 tasks (1 input?, 1 failed, 2 running, 1 succeeded)
 ```
 
-Check that the text remains visible while the conversation is idle. Newly launched panes can briefly appear as `unknown` before their first confirmed snapshot. These are real tmux tasks, not mocked UI data.
+Check that the text remains visible while the conversation is idle. The bell task still counts as running; its bell is an event notification, not a separate status. The input task initially counts as running and changes to `input?` after its prompt is stable across two polls. Newly launched panes can briefly appear as `unknown` before their first confirmed snapshot. Mixed states use parentheses and commas; a single state should collapse to a count and label, such as `tmux: 2 running`. These are real tmux tasks, not mocked UI data.
 
 ## Finish testing
 

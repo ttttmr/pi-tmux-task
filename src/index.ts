@@ -134,12 +134,16 @@ async function openCurrentTmuxTasksPanel(ctx: ExtensionContext, initialSnapshot?
   }
 }
 
-function updateTmuxTasksOverview(ctx: ExtensionContext, snapshot: TmuxSnapshot | undefined): void {
+function updateTmuxTasksOverview(
+  ctx: ExtensionContext,
+  snapshot: TmuxSnapshot | undefined,
+  stableInputPrompts?: ReadonlyMap<string, string>,
+): void {
   ctx.ui.setWidget("tmux-task", undefined);
   const status = !snapshot?.exists
     ? undefined
     : ctx.mode === "rpc"
-      ? formatTmuxTasksRpcOverview(snapshot.tasks)
+      ? formatTmuxTasksRpcOverview(snapshot.tasks, stableInputPrompts)
       : formatTmuxTasksOverview(snapshot.tasks, ctx.mode === "tui" ? ctx.ui.theme : undefined);
   ctx.ui.setStatus("tmux-task", status);
 }
@@ -328,7 +332,7 @@ async function handleActiveSnapshot(pi: ExtensionAPI, ctx: ExtensionContext, ses
   const { events, nextNotifiedInputs } = filterRepeatedInputEvents(rawEvents, snapshot, session.notifiedInputs);
   session.notifiedInputs = nextNotifiedInputs;
 
-  updateTmuxTasksOverview(ctx, snapshot);
+  updateTmuxTasksOverview(ctx, snapshot, session.notifiedInputs);
 
   if (runtime.activeSessionId !== session.sessionId) return;
 
@@ -369,7 +373,7 @@ async function activateSession(pi: ExtensionAPI, ctx: ExtensionContext): Promise
     session.bellHookInstalled = await tmuxInstallBellHook(session.sessionName);
   }
   runtime.activePoller = startTmuxPoller(session.sessionName, 2000, (snapshot) => handleActiveSnapshot(pi, ctx, session, snapshot));
-  updateTmuxTasksOverview(ctx, runtime.activePoller.getLatest() ?? session.previousSnapshot);
+  updateTmuxTasksOverview(ctx, runtime.activePoller.getLatest() ?? session.previousSnapshot, session.notifiedInputs);
   return session;
 }
 
@@ -447,7 +451,7 @@ export default function (pi: ExtensionAPI) {
 
     connectFooterClick(ctx);
     registerStartedTask(ctx, startedTask);
-    updateTmuxTasksOverview(ctx, session.previousSnapshot);
+    updateTmuxTasksOverview(ctx, session.previousSnapshot, session.notifiedInputs);
   });
 
   pi.registerCommand("tmux-tasks", {
