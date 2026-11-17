@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { visibleWidth } from '@earendil-works/pi-tui';
 import { FooterComponent, initTheme } from '@earendil-works/pi-coding-agent';
 import extension from '../src/index.ts';
-import { formatTmuxTasksOverview, formatTmuxTaskSummary, getTmuxTaskStatus } from '../src/ui/tasks-overview.ts';
+import { formatTmuxTasksOverview, formatTmuxTasksRpcOverview, formatTmuxTaskSummary, getTmuxTaskStatus } from '../src/ui/tasks-overview.ts';
 
 const theme = { fg: (_color, text) => text, bg: (_color, text) => text, bold: (text) => text };
 const task = (overrides = {}) => ({ windowId: '@1', windowName: 'task', paneStateKnown: true, dead: false, bell: false, ...overrides });
@@ -19,6 +19,21 @@ const tasks = [
 assert.deepEqual(tasks.map(getTmuxTaskStatus), ['running', 'input', 'notify', 'notify', 'done', 'failed', 'exited', 'unknown']);
 assert.equal(formatTmuxTaskSummary(tasks), 'tmux: 8 tasks · 1 running · 1 input · 2 notify · 1 done · 1 failed · 1 exited · 1 unknown');
 assert.equal(formatTmuxTaskSummary([]), 'tmux: 0 tasks');
+assert.equal(formatTmuxTasksRpcOverview(tasks), 'tmux: 8 tasks · 1 running · 1 input · 2 notify · 1 done · 1 failed · 1 exited · 1 unknown');
+assert.equal(formatTmuxTasksRpcOverview([]), undefined, 'RPC must hide an empty task list');
+for (const [overrides, label] of [
+  [{}, 'running'],
+  [{ outputPreview: 'Proceed? [y/N]' }, 'input'],
+  [{ bell: true }, 'notify'],
+  [{ dead: true, exitCode: 0, outputPreview: 'Proceed? [y/N]', bell: true }, 'done'],
+  [{ dead: true, exitCode: 1 }, 'failed'],
+  [{ dead: true }, 'exited'],
+  [{ paneStateKnown: false, dead: true, exitCode: 1 }, 'unknown'],
+]) {
+  const overview = formatTmuxTasksRpcOverview([task(overrides)]);
+  assert.equal(overview, `tmux: 1 task · 1 ${label}`, 'RPC status labels must be explicit and mutually exclusive');
+  assert.doesNotMatch(overview, /\x1b/, 'RPC status must not contain terminal colors');
+}
 assert.equal(formatTmuxTasksOverview(tasks, theme), 'tmux:8-5-1');
 assert.equal(formatTmuxTasksOverview(tasks), 'tmux:8-5-1');
 assert.equal(formatTmuxTasksOverview([], theme), undefined);
@@ -134,7 +149,20 @@ panel.handleInput('\x1b');
 await reopened;
 await shortcuts.get('alt+t')({ ...ctx, mode: 'rpc' });
 assert.equal(panelCount, 2);
-await handlers.get('session_shutdown')({ reason: 'reload' }, ctx);
+
+// RPC publishes only plain-text status, without opening a panel or reading the TUI theme.
+const rpcCtx = { ...ctx, mode: 'rpc', ui: { ...ctx.ui } };
+Object.defineProperty(rpcCtx.ui, 'theme', { get: () => assert.fail('RPC must not read the terminal theme') });
+session.previousSnapshot = { ...snapshot, exists: false, tasks: [] };
+const startedRpcEvent = { toolName: 'bash', isError: false, content: [{ type: 'text', text: `session=${sessionName}\nwindow_id=@9\ntask=rpc-task\n` }] };
+await handlers.get('tool_result')(startedRpcEvent, rpcCtx);
+assert.equal(statuses.get('tmux-task'), 'tmux: 1 task · 1 unknown', 'a newly launched RPC task is unconfirmed, not known running');
+session.previousSnapshot = { ...snapshot, tasks: tasks.slice(0, -1) };
+await handlers.get('tool_result')(startedRpcEvent, rpcCtx);
+assert.equal(statuses.get('tmux-task'), 'tmux: 8 tasks · 1 running · 1 input · 2 notify · 1 done · 1 failed · 1 exited · 1 unknown');
+assert.equal(panelCount, 2, 'RPC status updates must not open a task panel');
+await handlers.get('session_shutdown')({ reason: 'reload' }, rpcCtx);
+assert.equal(statuses.has('tmux-task'), false, 'RPC shutdown must clear the task status');
 assert.equal(footerActions.size, 0, 'reload must remove the old footer listener');
 runtime.sessions.delete(sessionId);
 runtime.activePoller = undefined;

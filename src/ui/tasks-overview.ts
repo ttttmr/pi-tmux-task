@@ -35,7 +35,7 @@ export function formatTmuxTaskSummary(tasks: TmuxTaskSnapshot[], theme?: Theme):
     const status = getTmuxTaskStatus(task);
     counts.set(status, (counts.get(status) ?? 0) + 1);
   }
-  const parts = [`tmux: ${tasks.length} tasks`];
+  const parts = [`tmux: ${tasks.length} ${tasks.length === 1 ? "task" : "tasks"}`];
   for (const status of Object.keys(taskStatusStyles) as Array<keyof typeof taskStatusStyles>) {
     const count = counts.get(status);
     if (!count) continue;
@@ -44,6 +44,11 @@ export function formatTmuxTaskSummary(tasks: TmuxTaskSnapshot[], theme?: Theme):
     parts.push(theme ? theme.fg(color, text) : text);
   }
   return parts.join(" · ");
+}
+
+/** Formats plain-text RPC task status without terminal colors; an empty task list hides the status. */
+export function formatTmuxTasksRpcOverview(tasks: TmuxTaskSnapshot[]): string | undefined {
+  return tasks.length > 0 ? formatTmuxTaskSummary(tasks) : undefined;
 }
 
 /** Formats nonzero footer counts; base text matches the dim usage row and an empty task list hides the status. */

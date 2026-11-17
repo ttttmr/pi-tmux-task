@@ -29,7 +29,7 @@ import {
   summarizeStaleTmuxSessions,
 } from "./tmux/stale.ts";
 import { showTmuxTasksPanel } from "./ui/tasks-panel.ts";
-import { formatTmuxTasksOverview } from "./ui/tasks-overview.ts";
+import { formatTmuxTasksOverview, formatTmuxTasksRpcOverview } from "./ui/tasks-overview.ts";
 
 type ManagedSession = {
   sessionId: string;
@@ -136,9 +136,12 @@ async function openCurrentTmuxTasksPanel(ctx: ExtensionContext, initialSnapshot?
 
 function updateTmuxTasksOverview(ctx: ExtensionContext, snapshot: TmuxSnapshot | undefined): void {
   ctx.ui.setWidget("tmux-task", undefined);
-  ctx.ui.setStatus("tmux-task", snapshot?.exists
-    ? formatTmuxTasksOverview(snapshot.tasks, ctx.mode === "tui" ? ctx.ui.theme : undefined)
-    : undefined);
+  const status = !snapshot?.exists
+    ? undefined
+    : ctx.mode === "rpc"
+      ? formatTmuxTasksRpcOverview(snapshot.tasks)
+      : formatTmuxTasksOverview(snapshot.tasks, ctx.mode === "tui" ? ctx.ui.theme : undefined);
+  ctx.ui.setStatus("tmux-task", status);
 }
 
 export function hasActiveTmuxTasks(snapshot: TmuxSnapshot): boolean {
