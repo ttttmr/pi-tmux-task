@@ -29,6 +29,15 @@ import {
   summarizeStaleTmuxSessions,
 } from "./tmux/stale.ts";
 import { showTmuxTasksPanel } from "./ui/tasks-panel.ts";
+import {
+  type AgentTurnState,
+  formatT3KeepaliveMessage,
+  isRunningUnderT3,
+  keepaliveClock,
+  resumeAgentTurnState,
+  listKeepaliveTasks,
+  shouldSendT3Keepalive,
+} from "./t3-keepalive.ts";
 import { formatTmuxTasksOverview, formatTmuxTasksRpcOverview } from "./ui/tasks-overview.ts";
 
 type ManagedSession = {
@@ -53,6 +62,13 @@ type RuntimeState = {
   activePoller: TmuxPollerHandle | undefined;
   sessions: Map<string, ManagedSession>;
   staleNotices: Map<string, StaleSessionNoticeState>;
+  /**
+   * The only copy of agent turn state, keyed by Pi session ID. It is kept apart from `sessions`,
+   * which can be dropped and recreated (reload, kill-all) while a poller still holds the old record.
+   */
+  agentTurns: Map<string, AgentTurnState>;
+  /** Bumped whenever the poller stops, so an in-flight callback from an old poller can tell it is stale. */
+  pollGeneration: number;
 };
 
 const RUNTIME_KEY = "__pi_tmux_task_runtime__";
@@ -61,7 +77,12 @@ const runtime = ((globalThis as Record<string, unknown>)[RUNTIME_KEY] ??= {
   activePoller: undefined,
   sessions: new Map<string, ManagedSession>(),
   staleNotices: new Map<string, StaleSessionNoticeState>(),
+  agentTurns: new Map<string, AgentTurnState>(),
+  pollGeneration: 0,
 }) as RuntimeState;
+// A runtime created by an older version of this extension lacks newer fields.
+runtime.agentTurns ??= new Map<string, AgentTurnState>();
+runtime.pollGeneration ??= 0;
 
 function formatTaskRef(task: TmuxTaskSnapshot): string {
   return `${task.windowId} (${task.windowName})`;
@@ -236,11 +257,13 @@ function ensureManagedSession(ctx: ExtensionContext): ManagedSession {
     firstUserMessage: undefined,
     syncedTitle: undefined,
   };
+  runtime.agentTurns.set(sessionId, resumeAgentTurnState(runtime.agentTurns.get(sessionId), ctx.isIdle(), keepaliveClock()));
   runtime.sessions.set(sessionId, session);
   return session;
 }
 
 function stopActivePoller(): void {
+  runtime.pollGeneration += 1;
   runtime.activePoller?.stop();
   runtime.activePoller = undefined;
 }
@@ -314,17 +337,20 @@ async function cleanAndNotifyStaleProjectSessions(ctx: ExtensionContext, current
   if (notice) ctx.ui.notify(notice, plan.active.length > 0 ? "warning" : "info");
 }
 
-async function handleActiveSnapshot(pi: ExtensionAPI, ctx: ExtensionContext, session: ManagedSession, snapshot: TmuxSnapshot): Promise<void> {
-  if (runtime.activeSessionId !== session.sessionId) return;
+async function handleActiveSnapshot(pi: ExtensionAPI, ctx: ExtensionContext, session: ManagedSession, snapshot: TmuxSnapshot, generation: number): Promise<void> {
+  // A session ID alone cannot tell a stopped poller from a same-ID restart after reload.
+  const isStale = () => runtime.pollGeneration !== generation || runtime.activeSessionId !== session.sessionId;
+  if (isStale()) return;
 
   if (!snapshot.exists) {
     session.bellHookInstalled = false;
   } else if (!session.bellHookInstalled) {
     session.bellHookInstalled = await tmuxInstallBellHook(session.sessionName);
   }
+  if (isStale()) return;
   if (snapshot.exists) await syncPiSessionTitleToTmux(ctx, session);
 
-  if (runtime.activeSessionId !== session.sessionId) return;
+  if (isStale()) return;
 
   const rawEvents = annotateManualKillEvents(diffTmuxSnapshots(session.previousSnapshot, snapshot), session.manuallyKilledWindowIds);
   session.previousSnapshot = snapshot;
@@ -334,7 +360,7 @@ async function handleActiveSnapshot(pi: ExtensionAPI, ctx: ExtensionContext, ses
 
   updateTmuxTasksOverview(ctx, snapshot, session.notifiedInputs);
 
-  if (runtime.activeSessionId !== session.sessionId) return;
+  if (isStale()) return;
 
   const message = formatTmuxTaskEvents(events);
   if (message) {
@@ -354,8 +380,11 @@ async function handleActiveSnapshot(pi: ExtensionAPI, ctx: ExtensionContext, ses
       },
       getTmuxTaskMessageOptions(events),
     );
+    // The event message already wakes the agent, so it doubles as the keepalive.
     return;
   }
+
+  maybeSendT3Keepalive(pi, ctx, session, snapshot);
 
   const notice = formatTmuxTaskNotice(events);
   if (!notice) return;
@@ -364,17 +393,76 @@ async function handleActiveSnapshot(pi: ExtensionAPI, ctx: ExtensionContext, ses
   ctx.ui.notify(notice, level);
 }
 
-async function activateSession(pi: ExtensionAPI, ctx: ExtensionContext): Promise<ManagedSession> {
+function maybeSendT3Keepalive(pi: ExtensionAPI, ctx: ExtensionContext, session: ManagedSession, snapshot: TmuxSnapshot): void {
+  const tasks = listKeepaliveTasks(snapshot);
+  const now = keepaliveClock();
+  const send = shouldSendT3Keepalive({
+    enabled: isRunningUnderT3(process.env, ctx.mode),
+    turn: agentTurnFor(session.sessionId),
+    agentIdle: ctx.isIdle(),
+    now,
+    runningTaskCount: tasks.length,
+  });
+  if (!send) return;
+
+  agentTurnFor(session.sessionId).lastKeepaliveAt = now;
+  pi.sendMessage(
+    {
+      customType: "tmux-task-keepalive",
+      content: formatT3KeepaliveMessage(tasks),
+      display: true,
+      details: {
+        source: "extension",
+        notUserInput: true,
+        sessionId: session.sessionId,
+        sessionName: session.sessionName,
+        windowIds: tasks.map((task) => task.windowId),
+      },
+    },
+    { triggerTurn: true, deliverAs: "followUp" },
+  );
+}
+
+function agentTurnFor(sessionId: string): AgentTurnState {
+  let turn = runtime.agentTurns.get(sessionId);
+  if (!turn) {
+    turn = resumeAgentTurnState(undefined, true, keepaliveClock());
+    runtime.agentTurns.set(sessionId, turn);
+  }
+  return turn;
+}
+
+function markAgentTurn(ctx: ExtensionContext, running: boolean): void {
+  const turn = agentTurnFor(sessionIdFor(ctx));
+  turn.running = running;
+  if (!running) turn.lastSettledAt = keepaliveClock();
+}
+
+type ActiveSession = {
+  session: ManagedSession;
+  /** The poller this activation started; never another activation's. */
+  poller: TmuxPollerHandle;
+  /** False once a newer activation or a shutdown has replaced this one. */
+  isCurrent: () => boolean;
+};
+
+/** Resolves to undefined when a newer activation or a shutdown superseded this one while it awaited. */
+async function activateSession(pi: ExtensionAPI, ctx: ExtensionContext): Promise<ActiveSession | undefined> {
   const session = ensureManagedSession(ctx);
 
   stopActivePoller();
+  // Claim the generation before awaiting, so a newer activation or shutdown supersedes this one.
+  const generation = runtime.pollGeneration;
   runtime.activeSessionId = session.sessionId;
   if (!session.bellHookInstalled) {
     session.bellHookInstalled = await tmuxInstallBellHook(session.sessionName);
   }
-  runtime.activePoller = startTmuxPoller(session.sessionName, 2000, (snapshot) => handleActiveSnapshot(pi, ctx, session, snapshot));
-  updateTmuxTasksOverview(ctx, runtime.activePoller.getLatest() ?? session.previousSnapshot, session.notifiedInputs);
-  return session;
+  const isCurrent = () => runtime.pollGeneration === generation && runtime.activeSessionId === session.sessionId;
+  if (!isCurrent()) return undefined;
+  const poller = startTmuxPoller(session.sessionName, 2000, (snapshot) => handleActiveSnapshot(pi, ctx, session, snapshot, generation));
+  runtime.activePoller = poller;
+  updateTmuxTasksOverview(ctx, poller.getLatest() ?? session.previousSnapshot, session.notifiedInputs);
+  return { session, poller, isCurrent };
 }
 
 function registerStartedTask(ctx: ExtensionContext, startedTask: TmuxTaskSnapshot): void {
@@ -406,8 +494,9 @@ export default function (pi: ExtensionAPI) {
   });
   pi.on("session_start", async (_event, ctx) => {
     connectFooterClick(ctx);
-    const session = await activateSession(pi, ctx);
-    await cleanAndNotifyStaleProjectSessions(ctx, session.sessionName);
+    const active = await activateSession(pi, ctx);
+    if (!active) return;
+    await cleanAndNotifyStaleProjectSessions(ctx, active.session.sessionName);
   });
 
   pi.on("session_shutdown", async (event, ctx) => {
@@ -423,11 +512,15 @@ export default function (pi: ExtensionAPI) {
     if (event.reason === "quit") {
       runtime.sessions.clear();
       runtime.staleNotices.clear();
+      runtime.agentTurns.clear();
     }
     if (runtime.activeSessionId === sessionId) runtime.activeSessionId = undefined;
     ctx.ui.setStatus("tmux-task", undefined);
     ctx.ui.setWidget("tmux-task", undefined);
   });
+
+  pi.on("agent_start", async (_event, ctx) => markAgentTurn(ctx, true));
+  pi.on("agent_settled", async (_event, ctx) => markAgentTurn(ctx, false));
 
   pi.on("tool_call", async (event, ctx) => {
     if (!isToolCallEventType("bash", event)) return;
@@ -458,10 +551,13 @@ export default function (pi: ExtensionAPI) {
     description: "Show and manage tmux tasks for the current Pi session",
     handler: async (args, ctx) => {
       const command = args.trim();
-      const session = await activateSession(pi, ctx);
+      const active = await activateSession(pi, ctx);
+      // Superseded by a newer activation or a shutdown: never act on another activation's tasks.
+      if (!active) return;
+      const { session, poller, isCurrent } = active;
       const sessionName = session.sessionName;
-      const refresh = async () => (runtime.activePoller ? await runtime.activePoller.refreshNow() : await collectTmuxSnapshot(sessionName));
-      const snapshot = await refresh();
+      const snapshot = await poller.refreshNow();
+      if (!isCurrent()) return;
 
       if (command === "prune-dead") {
         const deadTasks = snapshot.tasks.filter((task) => task.dead);
@@ -518,6 +614,7 @@ export default function (pi: ExtensionAPI) {
           return;
         }
 
+        if (!isCurrent()) return;
         for (const task of snapshot.tasks) session.manuallyKilledWindowIds.add(task.windowId);
         const ok = await tmuxKillSession(sessionName);
         if (!ok) {
