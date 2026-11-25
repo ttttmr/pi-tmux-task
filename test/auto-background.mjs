@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -363,6 +364,49 @@ try {
     assert.ok(rSlow.reason instanceof TmuxAutoBackgroundedError);
     assert.equal(rSlow.reason.info.taskName, "confirm-step-2");
     assert.equal(await tmuxHasSession(stagingSession), false);
+  }
+
+  // 5b. High-concurrency regression (>= UV_THREADPOOL_SIZE=4): 8 concurrent staged calls must not deadlock libuv threadpool
+  {
+    const probeFile = join(testRoot, "threadpool-probe.txt");
+    writeFileSync(probeFile, "probe-ok\n");
+
+    const count = 8;
+    const outputs = Array.from({ length: count }, () => []);
+    const started = Date.now();
+    const runs = Array.from({ length: count }, (_, idx) => {
+      const ops = createTmuxAutoBackgroundOperations({
+        sessionId,
+        sessionName: targetSession,
+        backgroundAfterSeconds: 5,
+      });
+      const cmd = idx < 6 ? `sleep 0.25; echo worker-${idx}` : `echo worker-${idx}`;
+      return ops.exec(cmd, testRoot, { onData: (b) => outputs[idx].push(b) });
+    });
+
+    // While all staged commands are live, async fs.promises.readFile must remain responsive (no threadpool starvation).
+    await sleep(100);
+    const probeContent = await Promise.race([
+      readFile(probeFile, "utf8"),
+      sleep(3000).then(() => {
+        throw new Error("libuv threadpool starved while concurrent staged bash commands were running");
+      }),
+    ]);
+    assert.equal(probeContent, "probe-ok\n");
+
+    const results = await Promise.race([
+      Promise.all(runs),
+      sleep(8000).then(() => {
+        throw new Error("concurrent staged bash commands deadlocked");
+      }),
+    ]);
+    // Must complete well before backgroundAfterSeconds (5s) so missed pane-died hooks are caught.
+    assert.ok(Date.now() - started < 4000, `concurrent burst took too long (${Date.now() - started}ms)`);
+    for (let idx = 0; idx < count; idx++) {
+      assert.equal(results[idx].exitCode, 0, `worker-${idx} should exit 0`);
+      assert.equal(Buffer.concat(outputs[idx]).toString("utf8"), `worker-${idx}\n`);
+    }
+    assert.equal(await tmuxHasSession(stagingSession), false, "staging session must be empty after concurrent burst");
   }
 
   // 6. Full extension `bash` tool registration & execution (foreground + auto-background + bypass + timeout + quit cleanup)

@@ -1,9 +1,16 @@
-import { execFile } from "node:child_process";
-import { constants as fsConstants, createReadStream, existsSync, watch, type FSWatcher } from "node:fs";
-import { access, mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  openSync,
+  readFileSync,
+  readSync,
+  watch,
+  type FSWatcher,
+} from "node:fs";
+import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { promisify } from "node:util";
 import type { BashOperations } from "@earendil-works/pi-coding-agent";
 import { createLocalBashOperations, truncateTail } from "@earendil-works/pi-coding-agent";
 import { resolveSignalExitCode } from "./parse.ts";
@@ -26,17 +33,17 @@ import {
   tmuxUnsetPaneHook,
 } from "./commands.ts";
 
-const execFileAsync = promisify(execFile);
-
 export const DEFAULT_AUTO_BACKGROUND_SECONDS = 30;
 export const AUTO_BACKGROUND_ENV_VAR = "PI_TMUX_AUTO_BG_SECONDS";
 const MAX_TASK_NAME_LENGTH = 40;
 const PREVIEW_BUFFER_MAX_BYTES = 32 * 1024;
 const PREVIEW_RESULT_MAX_BYTES = 8 * 1024;
 const PREVIEW_RESULT_MAX_LINES = 40;
-const FIFO_OPEN_TIMEOUT_MS = 5_000;
 const PIPE_CLOSE_TIMEOUT_MS = 1_000;
+const PIPE_DONE_POLL_INTERVAL_MS = 15;
 const DONE_POLL_INTERVAL_MS = 50;
+const OUTPUT_READ_CHUNK_BYTES = 64 * 1024;
+const OUTPUT_DRAIN_SLICE_BYTES = 256 * 1024;
 
 const VALID_TASK_NAME_RE = /^[A-Za-z0-9._-]{1,40}$/;
 const VALID_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -412,12 +419,12 @@ function appendRollingBuffer(buffer: Buffer, chunk: Buffer, maxBytes: number): B
   return combined.subarray(combined.length - maxBytes);
 }
 
-async function unblockFifoReader(fifoPath: string): Promise<void> {
+function readDoneFileSync(donePath: string): { exitCode: number | null } | undefined {
+  if (!existsSync(donePath)) return undefined;
   try {
-    const handle = await open(fifoPath, fsConstants.O_WRONLY | fsConstants.O_NONBLOCK);
-    await handle.close();
+    return parseDoneFileContent(readFileSync(donePath, "utf8"));
   } catch {
-    // Ignore: either no reader is waiting or FIFO is already gone.
+    return undefined;
   }
 }
 
@@ -457,7 +464,9 @@ export function createTmuxAutoBackgroundOperations(options: TmuxAutoBackgroundOp
 
       const startedAt = performance.now();
       const tmpDir = await mkdtemp(join(tmpdir(), "pi-tmux-bash-"));
-      const fifoPath = join(tmpDir, "out.fifo");
+      const outPath = join(tmpDir, "out.log");
+      const pipeDoneTmpPath = join(tmpDir, "pipe-done.tmp");
+      const pipeDonePath = join(tmpDir, "pipe-done");
       const envPath = join(tmpDir, "env.sh");
       const cmdPath = join(tmpDir, "cmd.sh");
       const doneHookPath = join(tmpDir, "done-hook.sh");
@@ -468,13 +477,20 @@ export function createTmuxAutoBackgroundOperations(options: TmuxAutoBackgroundOp
       let paneId: string | undefined;
       let launched = false;
       let promoted = false;
+      let outFd: number | undefined;
+      let readOffset = 0;
+      let outputFlushed = false;
+      let drainImmediate: ReturnType<typeof setImmediate> | undefined;
       let watcher: FSWatcher | undefined;
       let pollTimer: ReturnType<typeof setInterval> | undefined;
       let bgTimer: ReturnType<typeof setTimeout> | undefined;
       let hardTimeoutTimer: ReturnType<typeof setTimeout> | undefined;
-      let readStream: ReturnType<typeof createReadStream> | undefined;
 
       const clearTimers = () => {
+        if (drainImmediate) {
+          clearImmediate(drainImmediate);
+          drainImmediate = undefined;
+        }
         if (watcher) {
           watcher.close();
           watcher = undefined;
@@ -493,31 +509,46 @@ export function createTmuxAutoBackgroundOperations(options: TmuxAutoBackgroundOp
         }
       };
 
+      const closeOutFd = () => {
+        if (outFd !== undefined) {
+          const fd = outFd;
+          outFd = undefined;
+          try {
+            closeSync(fd);
+          } catch {
+            // Ignore close errors.
+          }
+        }
+      };
+
       const cleanupStagingAndTmp = async (killWindow: boolean) => {
         clearTimers();
+        closeOutFd();
         const targetWindowId = windowId;
         windowId = undefined;
         paneId = undefined;
         if (killWindow && targetWindowId) {
           await tmuxKillWindowById(targetWindowId);
         }
-        await unblockFifoReader(fifoPath);
-        readStream?.destroy();
         await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
       };
 
       try {
-        await execFileAsync("mkfifo", [fifoPath]);
         const effectiveEnv = env ?? process.env;
         await Promise.all([
+          writeFile(outPath, "", { mode: 0o600 }),
           writeFile(envPath, buildPaneEnvScript(effectiveEnv, options.sessionName), { mode: 0o600 }),
           writeFile(cmdPath, command, { mode: 0o600 }),
           writeFile(
             doneHookPath,
-            `#!/bin/sh\nprintf '%s\\t%s\\n' "$1" "$2" > ${shellQuote(doneTmpPath)} 2>/dev/null && mv -f ${shellQuote(doneTmpPath)} ${shellQuote(donePath)} 2>/dev/null || true\n`,
+            `#!/bin/sh\n[ "$1" = "$2" ] && [ "$3" = "1" ] || exit 0\nprintf '%s\\t%s\\n' "$4" "$5" > ${shellQuote(doneTmpPath)} 2>/dev/null && mv -f ${shellQuote(doneTmpPath)} ${shellQuote(donePath)} 2>/dev/null || true\n`,
             { mode: 0o700 },
           ),
         ]);
+
+        if (signal?.aborted) {
+          throw new Error("aborted");
+        }
 
         const created = await withSessionMutex(stagingSession, () =>
           tmuxCreateWindow(stagingSession, {
@@ -536,11 +567,15 @@ export function createTmuxAutoBackgroundOperations(options: TmuxAutoBackgroundOp
         windowId = created.windowId;
         paneId = created.paneId;
 
+        if (signal?.aborted) {
+          throw new Error("aborted");
+        }
+
         const remainOk = await tmuxSetWindowRemainOnExit(windowId);
         const hookOk = await tmuxSetPaneHook(
           paneId,
           "pane-died",
-          `run-shell "sh ${shellQuote(doneHookPath)} '#{pane_dead_status}' '#{pane_dead_signal}'"`,
+          `run-shell -b "sh ${shellQuote(doneHookPath)} ${shellQuote(paneId)} '#{pane_id}' '#{pane_dead}' '#{pane_dead_status}' '#{pane_dead_signal}'"`,
         );
         if (!remainOk || !hookOk) {
           await cleanupStagingAndTmp(true);
@@ -550,69 +585,118 @@ export function createTmuxAutoBackgroundOperations(options: TmuxAutoBackgroundOp
         const normalizer = createCrlfNormalizer();
         let previewBuffer: Buffer = Buffer.alloc(0);
         let totalPreviewBytes = 0;
+        const readScratch = Buffer.allocUnsafe(OUTPUT_READ_CHUNK_BYTES);
 
-        readStream = createReadStream(fifoPath);
-        const fifoOpened = new Promise<void>((resolve, reject) => {
-          const timer = setTimeout(() => reject(new Error("FIFO open timeout")), FIFO_OPEN_TIMEOUT_MS);
-          const onAbortBeforeOpen = () => {
-            clearTimeout(timer);
-            reject(new Error("aborted"));
-          };
-          signal?.addEventListener("abort", onAbortBeforeOpen, { once: true });
-          readStream!.once("open", () => {
-            clearTimeout(timer);
-            signal?.removeEventListener("abort", onAbortBeforeOpen);
-            resolve();
-          });
-          readStream!.once("error", (error) => {
-            clearTimeout(timer);
-            signal?.removeEventListener("abort", onAbortBeforeOpen);
-            reject(error);
-          });
-        });
+        const emitNormalized = (buf: Buffer) => {
+          if (buf.length === 0) return;
+          totalPreviewBytes += buf.length;
+          previewBuffer = appendRollingBuffer(previewBuffer, buf, PREVIEW_BUFFER_MAX_BYTES);
+          onData(buf);
+        };
 
-        let fifoEndedResolved = false;
-        const fifoEnded = new Promise<void>((resolve) => {
-          const done = () => {
-            if (fifoEndedResolved) return;
-            fifoEndedResolved = true;
+        // Read from a regular file via non-blocking pread (readSync) so concurrent bash calls
+        // never occupy libuv threadpool workers waiting on a blocking FIFO.
+        const drainOutput = (maxBytes = OUTPUT_DRAIN_SLICE_BYTES): boolean => {
+          if (outFd === undefined) return false;
+          let totalRead = 0;
+          while (totalRead < maxBytes) {
+            let bytesRead = 0;
+            try {
+              bytesRead = readSync(outFd, readScratch, 0, readScratch.length, readOffset);
+            } catch {
+              return false;
+            }
+            if (bytesRead <= 0) return false;
+            readOffset += bytesRead;
+            totalRead += bytesRead;
+            emitNormalized(normalizer.push(readScratch.subarray(0, bytesRead)));
+          }
+          return true;
+        };
+
+        const scheduleDrain = () => {
+          if (outFd === undefined) return;
+          const hasMore = drainOutput();
+          if (hasMore && outFd !== undefined && !drainImmediate) {
+            drainImmediate = setImmediate(() => {
+              drainImmediate = undefined;
+              scheduleDrain();
+            });
+          }
+        };
+
+        const flushRemainingOutput = async () => {
+          if (drainImmediate) {
+            clearImmediate(drainImmediate);
+            drainImmediate = undefined;
+          }
+          while (drainOutput(OUTPUT_DRAIN_SLICE_BYTES * 2)) {
+            await new Promise<void>((resolve) => setImmediate(resolve));
+          }
+          closeOutFd();
+          if (!outputFlushed) {
+            outputFlushed = true;
             const trailing = normalizer.flush();
-            if (trailing && trailing.length > 0) {
-              totalPreviewBytes += trailing.length;
-              previewBuffer = appendRollingBuffer(previewBuffer, trailing, PREVIEW_BUFFER_MAX_BYTES);
-              onData(trailing);
-            }
-            resolve();
-          };
-          readStream!.on("data", (chunk: string | Buffer) => {
-            const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
-            const normalized = normalizer.push(buf);
-            if (normalized.length > 0) {
-              totalPreviewBytes += normalized.length;
-              previewBuffer = appendRollingBuffer(previewBuffer, normalized, PREVIEW_BUFFER_MAX_BYTES);
-              onData(normalized);
-            }
-          });
-          readStream!.once("end", done);
-          readStream!.once("close", done);
-          readStream!.once("error", done);
-        });
+            if (trailing) emitNormalized(trailing);
+          }
+        };
 
-        const pipeOk = await tmuxPipePane(paneId, `cat > ${shellQuote(fifoPath)}`);
+        const waitForPipeDone = async (interruptSignal?: AbortSignal): Promise<void> => {
+          if (existsSync(pipeDonePath) || interruptSignal?.aborted) return;
+          await new Promise<void>((resolve) => {
+            let finished = false;
+            let checkTimer: ReturnType<typeof setInterval> | undefined;
+            let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+            let pipeWatcher: FSWatcher | undefined;
+
+            const finish = () => {
+              if (finished) return;
+              finished = true;
+              interruptSignal?.removeEventListener("abort", finish);
+              if (checkTimer) clearInterval(checkTimer);
+              if (timeoutTimer) clearTimeout(timeoutTimer);
+              if (pipeWatcher) pipeWatcher.close();
+              resolve();
+            };
+
+            const check = () => {
+              if (existsSync(pipeDonePath)) finish();
+            };
+
+            interruptSignal?.addEventListener("abort", finish, { once: true });
+            try {
+              pipeWatcher = watch(tmpDir, (_eventType, filename) => {
+                if (!filename || filename === "pipe-done") {
+                  check();
+                }
+              });
+            } catch {
+              // Fallback interval still checks pipeDonePath.
+            }
+            checkTimer = setInterval(check, PIPE_DONE_POLL_INTERVAL_MS);
+            checkTimer.unref?.();
+            timeoutTimer = setTimeout(finish, PIPE_CLOSE_TIMEOUT_MS);
+            timeoutTimer.unref?.();
+            check();
+          });
+        };
+
+        outFd = openSync(outPath, "r");
+
+        // tmux pipe-pane creates the kernel pipe synchronously before returning, so output
+        // produced right after respawn-pane is buffered until cat appends it to out.log.
+        const pipeCommand =
+          `cat >> ${shellQuote(outPath)}; ` +
+          `printf '1\\n' > ${shellQuote(pipeDoneTmpPath)} 2>/dev/null && ` +
+          `mv -f ${shellQuote(pipeDoneTmpPath)} ${shellQuote(pipeDonePath)} 2>/dev/null || true`;
+        const pipeOk = await tmuxPipePane(paneId, pipeCommand);
         if (!pipeOk) {
           await cleanupStagingAndTmp(true);
           return fallbackOps.exec(command, cwd, { onData, signal, timeout, env });
         }
 
-        try {
-          await fifoOpened;
-        } catch (err) {
-          if (err instanceof Error && err.message === "aborted") {
-            await cleanupStagingAndTmp(true);
-            throw err;
-          }
-          await cleanupStagingAndTmp(true);
-          return fallbackOps.exec(command, cwd, { onData, signal, timeout, env });
+        if (signal?.aborted) {
+          throw new Error("aborted");
         }
 
         const respawnOk = await tmuxRespawnPane(paneId, cwd, [
@@ -629,13 +713,6 @@ export function createTmuxAutoBackgroundOperations(options: TmuxAutoBackgroundOp
         }
         launched = true;
 
-        const waitForFifoEnd = async () => {
-          await Promise.race([
-            fifoEnded,
-            new Promise<void>((resolve) => setTimeout(resolve, PIPE_CLOSE_TIMEOUT_MS)),
-          ]);
-        };
-
         return await new Promise<{ exitCode: number | null }>((resolve, reject) => {
           let settled = false;
           let promoting = false;
@@ -645,24 +722,23 @@ export function createTmuxAutoBackgroundOperations(options: TmuxAutoBackgroundOp
             settled = true;
             clearTimers();
             signal?.removeEventListener("abort", onAbort);
-            if (windowId) {
-              await tmuxKillWindowById(windowId);
+            const targetWindowId = windowId;
+            windowId = undefined;
+            paneId = undefined;
+            if (targetWindowId) {
+              await tmuxKillWindowById(targetWindowId);
             }
-            await waitForFifoEnd();
+            await waitForPipeDone();
+            await flushRemainingOutput();
             await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
             resolve({ exitCode });
           };
 
-          const checkDoneFile = async () => {
+          const checkDoneFile = () => {
             if (settled || promoting) return;
-            if (!existsSync(donePath)) return;
-            try {
-              const content = await readFile(donePath, "utf8");
-              const parsed = parseDoneFileContent(content);
-              await finishWithExit(parsed.exitCode);
-            } catch {
-              // Retry on next tick if file is transiently unavailable.
-            }
+            const parsed = readDoneFileSync(donePath);
+            if (!parsed) return;
+            void finishWithExit(parsed.exitCode);
           };
 
           const onAbort = () => {
@@ -681,15 +757,19 @@ export function createTmuxAutoBackgroundOperations(options: TmuxAutoBackgroundOp
 
           try {
             watcher = watch(tmpDir, (_eventType, filename) => {
+              if (!filename || filename === "out.log") {
+                scheduleDrain();
+              }
               if (!filename || filename === "done") {
-                void checkDoneFile();
+                checkDoneFile();
               }
             });
           } catch {
-            // Fallback interval still checks donePath.
+            // Fallback interval still drains out.log and checks donePath.
           }
           pollTimer = setInterval(() => {
-            void checkDoneFile();
+            scheduleDrain();
+            checkDoneFile();
           }, DONE_POLL_INTERVAL_MS);
           pollTimer.unref?.();
 
@@ -707,16 +787,20 @@ export function createTmuxAutoBackgroundOperations(options: TmuxAutoBackgroundOp
             if (settled || promoting) return;
             promoting = true;
             void (async () => {
+              const failDuringPromotion = async (err: Error, killWindow = true) => {
+                settled = true;
+                clearTimers();
+                signal?.removeEventListener("abort", onAbort);
+                await cleanupStagingAndTmp(killWindow);
+                reject(err);
+              };
+
               // If the process finished right at the threshold, return normally instead of promoting.
-              if (existsSync(donePath)) {
-                try {
-                  const parsed = parseDoneFileContent(await readFile(donePath, "utf8"));
-                  promoting = false;
-                  await finishWithExit(parsed.exitCode);
-                  return;
-                } catch {
-                  // Fall through to live pane state check.
-                }
+              const doneParsed = readDoneFileSync(donePath);
+              if (doneParsed) {
+                promoting = false;
+                await finishWithExit(doneParsed.exitCode);
+                return;
               }
 
               const deadState = await tmuxGetPaneDeadState(windowId!);
@@ -727,20 +811,12 @@ export function createTmuxAutoBackgroundOperations(options: TmuxAutoBackgroundOp
               }
 
               if (signal?.aborted) {
-                settled = true;
-                clearTimers();
-                signal.removeEventListener("abort", onAbort);
-                await cleanupStagingAndTmp(true);
-                reject(new Error("aborted"));
+                await failDuringPromotion(new Error("aborted"));
                 return;
               }
 
               if (timeout !== undefined && performance.now() - startedAt >= timeout * 1000) {
-                settled = true;
-                clearTimers();
-                signal?.removeEventListener("abort", onAbort);
-                await cleanupStagingAndTmp(true);
-                reject(new Error(`timeout:${timeout}`));
+                await failDuringPromotion(new Error(`timeout:${timeout}`));
                 return;
               }
 
@@ -757,7 +833,12 @@ export function createTmuxAutoBackgroundOperations(options: TmuxAutoBackgroundOp
                 }
               }
 
-              await waitForFifoEnd();
+              await waitForPipeDone(signal);
+              if (signal?.aborted) {
+                await failDuringPromotion(new Error("aborted"));
+                return;
+              }
+              await flushRemainingOutput();
 
               const displayCommand = normalizeDisplayCommand(command);
               const taskName = await withSessionMutex(options.sessionName, async () => {
@@ -794,6 +875,17 @@ export function createTmuxAutoBackgroundOperations(options: TmuxAutoBackgroundOp
                 return chosenName;
               });
 
+              if (signal?.aborted) {
+                await failDuringPromotion(new Error("aborted"), true);
+                return;
+              }
+
+              const elapsedMs = performance.now() - startedAt;
+              if (timeout !== undefined && elapsedMs >= timeout * 1000) {
+                await failDuringPromotion(new Error(`timeout:${timeout}`), true);
+                return;
+              }
+
               settled = true;
               clearTimers();
               signal?.removeEventListener("abort", onAbort);
@@ -804,7 +896,6 @@ export function createTmuxAutoBackgroundOperations(options: TmuxAutoBackgroundOp
                 maxLines: PREVIEW_RESULT_MAX_LINES,
                 maxBytes: PREVIEW_RESULT_MAX_BYTES,
               });
-              const elapsedMs = performance.now() - startedAt;
               const elapsedSeconds = Math.round(elapsedMs / 100) / 10;
               const remainingTimeoutMs =
                 timeout !== undefined ? Math.max(0, Math.round(timeout * 1000 - elapsedMs)) : undefined;
@@ -835,8 +926,9 @@ export function createTmuxAutoBackgroundOperations(options: TmuxAutoBackgroundOp
             });
           }, options.backgroundAfterSeconds * 1000);
 
-          // Check immediately in case the command already finished before watcher attached.
-          void checkDoneFile();
+          // Drain and check immediately in case the command already wrote output or finished.
+          scheduleDrain();
+          checkDoneFile();
         });
       } catch (err) {
         if (!launched) {
