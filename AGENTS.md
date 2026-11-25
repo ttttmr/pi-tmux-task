@@ -44,6 +44,7 @@ This repository is a **Pi extension package** for Pi-session-scoped background t
 │   ├── index.ts
 │   ├── types.ts
 │   ├── tmux/
+│   │   ├── auto-background.ts
 │   │   ├── commands.ts
 │   │   ├── events.ts
 │   │   ├── parse.ts
@@ -52,6 +53,7 @@ This repository is a **Pi extension package** for Pi-session-scoped background t
 │   └── ui/
 │       └── tasks-panel.ts
 └── test/
+    ├── auto-background.mjs
     ├── context.mjs
     ├── events.mjs
     └── tmux-integration.sh
@@ -63,8 +65,9 @@ This repository is a **Pi extension package** for Pi-session-scoped background t
 - `docs/tmux-task-event-flow.md`: event-flow notes for polling, diffing, notifications, and `/tmux-tasks`.
 - `skills/tmux-task-manager/SKILL.md`: the agent-facing background-task-management contract.
 - `skills/tmux-task-manager/tmux-task-run.sh`: helper to start or rerun a named task slot with injected `PI_TMUX_SESSION` and `remain-on-exit`.
-- `src/index.ts`: extension entry point; wires session lifecycle, env injection, polling, notifications, and `/tmux-tasks` command.
+- `src/index.ts`: extension entry point; wires session lifecycle, `bash` tool override (env injection + auto-backgrounding), polling, notifications, and `/tmux-tasks` command.
 - `src/context.ts`: session-name computation logic shared by runtime/tests.
+- `src/tmux/auto-background.ts`: tmux staging and seamless promotion of foreground `bash` calls that exceed the threshold (default 30s).
 - `src/tmux/commands.ts`: tmux subprocess wrappers.
 - `src/tmux/parse.ts`: parsing of `list-windows` / `list-panes` output.
 - `src/tmux/snapshot.ts`: collects the current tmux session snapshot.
@@ -103,7 +106,7 @@ Behavior:
 - `project-slug` is derived from the basename of `ctx.cwd`.
 - `session-id` is the full Pi session id.
 - Since `project-slug` uses only the basename, historical-session cleanup/notice behavior is best-effort by project slug, not strict absolute-path ownership.
-- The extension prepends every bash tool call with `export PI_TMUX_SESSION=...` as the single task-routing variable.
+- The extension overrides the built-in `bash` tool to inject `PI_TMUX_SESSION` in `env` and automatically move commands still running after `backgroundAfter` seconds (default `30s`, env override `PI_TMUX_AUTO_BG_SECONDS`, set `0` to disable) from a hidden staging tmux session (`_pi-tmux-stage-<session-id>`) into `$PI_TMUX_SESSION` via `tmux move-window`, preserving the live PTY and interactive `send-keys` support.
 - The task helper runs tasks from the directory where it is invoked, so a command can `cd` into a worktree or subdirectory before calling the helper.
 - The task helper explicitly exports the same `PI_TMUX_SESSION` inside task panes so they do not inherit stale tmux server environment values.
 

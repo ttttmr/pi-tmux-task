@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
+import { createBashToolDefinition, createLocalBashOperations } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import type { TmuxSnapshot, TmuxTaskSnapshot } from "./types.ts";
 import { computeTmuxSessionName, projectSlugForPath } from "./context.ts";
 import {
@@ -13,13 +14,27 @@ import {
 } from "./tmux/events.ts";
 import { startTmuxPoller, type TmuxPollerHandle } from "./tmux/poller.ts";
 import {
+  tmuxGetWindowPanes,
   tmuxInstallBellHook,
+  tmuxIsAvailable,
   tmuxKillSession,
   tmuxKillWindowById,
   tmuxListSessions,
   tmuxListSessionTitles,
   tmuxSetSessionTitle,
+  tmuxTerminateWindow,
 } from "./tmux/commands.ts";
+import {
+  type AutoBackgroundedTaskInfo,
+  DEFAULT_AUTO_BACKGROUND_SECONDS,
+  MAX_TIMER_MS,
+  TmuxAutoBackgroundedError,
+  computeStagingSessionName,
+  createTmuxAutoBackgroundOperations,
+  formatAutoBackgroundResult,
+  resolveAutoBackgroundSeconds,
+  shouldBypassAutoBackground,
+} from "./tmux/auto-background.ts";
 import { collectTmuxSnapshot } from "./tmux/snapshot.ts";
 import {
   attachPiSessionTitlesToStaleTmuxSessions,
@@ -40,12 +55,19 @@ import {
 } from "./t3-keepalive.ts";
 import { formatTmuxTasksOverview, formatTmuxTasksRpcOverview } from "./ui/tasks-overview.ts";
 
+type BackgroundTimeoutEntry = {
+  timer: ReturnType<typeof setTimeout>;
+  seenInSnapshot: boolean;
+};
+
 type ManagedSession = {
   sessionId: string;
   sessionName: string;
   previousSnapshot: TmuxSnapshot | undefined;
   notifiedInputs: Map<string, string>;
   manuallyKilledWindowIds: Set<string>;
+  backgroundTimeouts: Map<string, BackgroundTimeoutEntry>;
+  timedOutWindowSeconds: Map<string, number>;
   bellHookInstalled: boolean;
   firstUserMessage: string | undefined;
   syncedTitle: string | undefined;
@@ -69,6 +91,10 @@ type RuntimeState = {
   agentTurns: Map<string, AgentTurnState>;
   /** Bumped whenever the poller stops, so an in-flight callback from an old poller can tell it is stale. */
   pollGeneration: number;
+  /** Session IDs that launched at least one staged foreground bash command and may have a staging tmux session to clean up. */
+  usedStagingSessions: Set<string>;
+  /** Cached once tmux is confirmed available; re-probed if previously false. */
+  tmuxAvailable: boolean;
 };
 
 const RUNTIME_KEY = "__pi_tmux_task_runtime__";
@@ -79,10 +105,54 @@ const runtime = ((globalThis as Record<string, unknown>)[RUNTIME_KEY] ??= {
   staleNotices: new Map<string, StaleSessionNoticeState>(),
   agentTurns: new Map<string, AgentTurnState>(),
   pollGeneration: 0,
+  usedStagingSessions: new Set<string>(),
+  tmuxAvailable: false,
 }) as RuntimeState;
 // A runtime created by an older version of this extension lacks newer fields.
 runtime.agentTurns ??= new Map<string, AgentTurnState>();
 runtime.pollGeneration ??= 0;
+runtime.usedStagingSessions ??= new Set<string>();
+runtime.tmuxAvailable ??= false;
+
+const bashToolParameters = Type.Object({
+  command: Type.String({ description: "Shell command to execute" }),
+  timeout: Type.Optional(
+    Type.Number({
+      description:
+        "Hard timeout in seconds (optional, kills the command if exceeded — enforced both in foreground and after auto-backgrounding)",
+    }),
+  ),
+  backgroundAfter: Type.Optional(
+    Type.Number({
+      description: `Seconds to wait in foreground before automatically moving a still-running command to a managed tmux background task (default: ${DEFAULT_AUTO_BACKGROUND_SECONDS}; set 0 to disable auto-backgrounding and keep in foreground)`,
+    }),
+  ),
+  taskName: Type.Optional(
+    Type.String({
+      description: "Optional tmux task name (1-40 chars: letters, numbers, dot, underscore, hyphen) if the command moves to background",
+    }),
+  ),
+});
+
+const bashToolOutputSchema = Type.Object({
+  output: Type.String({ description: "Combined stdout and stderr, possibly truncated" }),
+  truncated: Type.Boolean(),
+  full_output_path: Type.Optional(Type.String({ description: "Full output, when truncated" })),
+  exit_code: Type.Optional(Type.Number({ description: "Process exit code when finished in foreground" })),
+  wall_time_seconds: Type.Number(),
+  backgrounded: Type.Optional(Type.Boolean({ description: "True when moved to a managed tmux background task" })),
+  session: Type.Optional(Type.String({ description: "Managed tmux session name when backgrounded" })),
+  window_id: Type.Optional(Type.String({ description: "Managed tmux window_id when backgrounded" })),
+  task: Type.Optional(Type.String({ description: "Managed tmux task name when backgrounded" })),
+  timeout: Type.Optional(Type.Number({ description: "Hard timeout in seconds enforced on the backgrounded task" })),
+});
+
+async function checkTmuxAvailableCached(): Promise<boolean> {
+  if (runtime.tmuxAvailable) return true;
+  const available = await tmuxIsAvailable();
+  if (available) runtime.tmuxAvailable = true;
+  return available;
+}
 
 function formatTaskRef(task: TmuxTaskSnapshot): string {
   return `${task.windowId} (${task.windowName})`;
@@ -121,13 +191,24 @@ function taskDetails(task: TmuxTaskSnapshot) {
 function eventDetails(event: TmuxTaskEvent) {
   switch (event.type) {
     case "started":
-    case "exited":
     case "notify":
       return { type: event.type, task: taskDetails(event.task) };
+    case "exited":
+      return {
+        type: event.type,
+        ...(event.reason ? { reason: event.reason } : {}),
+        ...(event.timeoutSeconds !== undefined ? { timeoutSeconds: event.timeoutSeconds } : {}),
+        task: taskDetails(event.task),
+      };
     case "input":
       return { type: event.type, prompt: event.prompt, task: taskDetails(event.task) };
     case "disappeared":
-      return { type: event.type, reason: event.reason, previous: taskDetails(event.previous) };
+      return {
+        type: event.type,
+        reason: event.reason,
+        ...(event.timeoutSeconds !== undefined ? { timeoutSeconds: event.timeoutSeconds } : {}),
+        previous: taskDetails(event.previous),
+      };
   }
 }
 
@@ -147,7 +228,10 @@ async function openCurrentTmuxTasksPanel(ctx: ExtensionContext, initialSnapshot?
       sessionName: session.sessionName,
       initialSnapshot: snapshot,
       refresh,
-      onManualKill: (task) => session.manuallyKilledWindowIds.add(task.windowId),
+      onManualKill: (task) => {
+        session.manuallyKilledWindowIds.add(task.windowId);
+        clearBackgroundTimeout(session, task.windowId);
+      },
       onManualKillFailed: (task) => session.manuallyKilledWindowIds.delete(task.windowId),
     });
   } finally {
@@ -204,6 +288,93 @@ export function annotateManualKillEvents(events: TmuxTaskEvent[], manuallyKilled
   });
 }
 
+export function annotateTimeoutEvents(events: TmuxTaskEvent[], timedOutWindowSeconds: Map<string, number>): TmuxTaskEvent[] {
+  return events.map((event) => {
+    if (event.type === "exited") {
+      const timeoutSeconds = timedOutWindowSeconds.get(event.task.windowId);
+      if (timeoutSeconds === undefined) return event;
+      timedOutWindowSeconds.delete(event.task.windowId);
+      return { ...event, reason: "timeout" as const, timeoutSeconds };
+    }
+    if (event.type === "disappeared") {
+      const timeoutSeconds = timedOutWindowSeconds.get(event.previous.windowId);
+      if (timeoutSeconds === undefined) return event;
+      timedOutWindowSeconds.delete(event.previous.windowId);
+      if (event.reason !== undefined) return event;
+      return { ...event, reason: "timeout" as const, timeoutSeconds };
+    }
+    return event;
+  });
+}
+
+function clearBackgroundTimeout(session: ManagedSession, windowId: string): void {
+  const entry = session.backgroundTimeouts?.get(windowId);
+  if (entry) {
+    clearTimeout(entry.timer);
+    session.backgroundTimeouts.delete(windowId);
+  }
+}
+
+function clearAllBackgroundTimeouts(session: ManagedSession | undefined): void {
+  if (!session?.backgroundTimeouts) return;
+  for (const entry of session.backgroundTimeouts.values()) {
+    clearTimeout(entry.timer);
+  }
+  session.backgroundTimeouts.clear();
+  session.timedOutWindowSeconds?.clear();
+}
+
+function pruneFinishedBackgroundTimeouts(session: ManagedSession, snapshot: TmuxSnapshot): void {
+  if (!session.backgroundTimeouts || session.backgroundTimeouts.size === 0) return;
+  const tasksById = new Map(snapshot.tasks.map((task) => [task.windowId, task]));
+  for (const [windowId, entry] of [...session.backgroundTimeouts.entries()]) {
+    const task = tasksById.get(windowId);
+    if (task) {
+      if (task.dead) {
+        clearBackgroundTimeout(session, windowId);
+      } else {
+        entry.seenInSnapshot = true;
+      }
+    } else if (entry.seenInSnapshot) {
+      clearBackgroundTimeout(session, windowId);
+    }
+  }
+}
+
+function scheduleBackgroundTimeout(
+  session: ManagedSession,
+  info: AutoBackgroundedTaskInfo,
+  seenInSnapshot = false,
+): void {
+  const { timeoutSeconds } = info;
+  if (timeoutSeconds === undefined) return;
+  session.backgroundTimeouts ??= new Map();
+  session.timedOutWindowSeconds ??= new Map();
+  clearBackgroundTimeout(session, info.windowId);
+
+  const delayMs = Math.max(0, info.remainingTimeoutMs ?? Math.round(timeoutSeconds * 1000));
+  const timer = setTimeout(() => {
+    session.backgroundTimeouts.delete(info.windowId);
+    void (async () => {
+      const panes = await tmuxGetWindowPanes(info.windowId);
+      if (panes.length === 0 || panes.every((pane) => pane.dead)) return;
+
+      session.timedOutWindowSeconds.set(info.windowId, timeoutSeconds);
+      const outcome = await tmuxTerminateWindow(info.windowId);
+      if (outcome === "missing" || outcome === "already-dead") {
+        session.timedOutWindowSeconds.delete(info.windowId);
+        return;
+      }
+
+      if (runtime.activeSessionId === session.sessionId && runtime.activePoller) {
+        await runtime.activePoller.refreshNow();
+      }
+    })().catch(() => {});
+  }, delayMs);
+  timer.unref?.();
+  session.backgroundTimeouts.set(info.windowId, { timer, seenInSnapshot });
+}
+
 async function pruneDeadTaskWindows(tasks: TmuxTaskSnapshot[]): Promise<Set<string>> {
   const deadTasks = tasks.filter((task) => task.dead);
   const results = await Promise.all(deadTasks.map(async (task) => ({ task, ok: await tmuxKillWindowById(task.windowId) })));
@@ -245,7 +416,11 @@ function sessionNameFor(ctx: ExtensionContext): string {
 function ensureManagedSession(ctx: ExtensionContext): ManagedSession {
   const sessionId = sessionIdFor(ctx);
   const existing = runtime.sessions.get(sessionId);
-  if (existing) return existing;
+  if (existing) {
+    existing.backgroundTimeouts ??= new Map();
+    existing.timedOutWindowSeconds ??= new Map();
+    return existing;
+  }
 
   const session: ManagedSession = {
     sessionId,
@@ -253,6 +428,8 @@ function ensureManagedSession(ctx: ExtensionContext): ManagedSession {
     previousSnapshot: undefined,
     notifiedInputs: new Map<string, string>(),
     manuallyKilledWindowIds: new Set<string>(),
+    backgroundTimeouts: new Map<string, BackgroundTimeoutEntry>(),
+    timedOutWindowSeconds: new Map<string, number>(),
     bellHookInstalled: false,
     firstUserMessage: undefined,
     syncedTitle: undefined,
@@ -352,7 +529,13 @@ async function handleActiveSnapshot(pi: ExtensionAPI, ctx: ExtensionContext, ses
 
   if (isStale()) return;
 
-  const rawEvents = annotateManualKillEvents(diffTmuxSnapshots(session.previousSnapshot, snapshot), session.manuallyKilledWindowIds);
+  session.timedOutWindowSeconds ??= new Map();
+  pruneFinishedBackgroundTimeouts(session, snapshot);
+
+  const rawEvents = annotateTimeoutEvents(
+    annotateManualKillEvents(diffTmuxSnapshots(session.previousSnapshot, snapshot), session.manuallyKilledWindowIds),
+    session.timedOutWindowSeconds,
+  );
   session.previousSnapshot = snapshot;
 
   const { events, nextNotifiedInputs } = filterRepeatedInputEvents(rawEvents, snapshot, session.notifiedInputs);
@@ -467,6 +650,8 @@ async function activateSession(pi: ExtensionAPI, ctx: ExtensionContext): Promise
 
 function registerStartedTask(ctx: ExtensionContext, startedTask: TmuxTaskSnapshot): void {
   const session = ensureManagedSession(ctx);
+  clearBackgroundTimeout(session, startedTask.windowId);
+  session.timedOutWindowSeconds.delete(startedTask.windowId);
   session.previousSnapshot = session.previousSnapshot
     ? { ...session.previousSnapshot, exists: true, tasks: [...session.previousSnapshot.tasks.filter((task) => task.windowId !== startedTask.windowId), startedTask] }
     : { sessionName: session.sessionName, exists: true, tasks: [startedTask], capturedAt: Date.now() };
@@ -508,8 +693,20 @@ export default function (pi: ExtensionAPI) {
 
     stopActivePoller();
     await cleanUpInactiveCurrentSession(sessionName);
+    if (runtime.usedStagingSessions.delete(sessionId)) {
+      await tmuxKillSession(computeStagingSessionName(sessionId));
+    }
+    clearAllBackgroundTimeouts(runtime.sessions.get(sessionId));
     runtime.sessions.delete(sessionId);
     if (event.reason === "quit") {
+      for (const managed of runtime.sessions.values()) {
+        clearAllBackgroundTimeouts(managed);
+      }
+      const remainingStagingIds = [...runtime.usedStagingSessions];
+      runtime.usedStagingSessions.clear();
+      await Promise.all(
+        remainingStagingIds.map((remainingId) => tmuxKillSession(computeStagingSessionName(remainingId))),
+      );
       runtime.sessions.clear();
       runtime.staleNotices.clear();
       runtime.agentTurns.clear();
@@ -522,18 +719,132 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_start", async (_event, ctx) => markAgentTurn(ctx, true));
   pi.on("agent_settled", async (_event, ctx) => markAgentTurn(ctx, false));
 
-  pi.on("tool_call", async (event, ctx) => {
-    if (!isToolCallEventType("bash", event)) return;
+  if (typeof pi.registerTool === "function") {
+    pi.registerTool({
+      name: "bash",
+      label: "bash",
+      description: `Execute a bash command in the current working directory. Returns stdout and stderr (truncated to last 2000 lines or 50KB). Commands still running after backgroundAfter seconds (default ${DEFAULT_AUTO_BACKGROUND_SECONDS}s) are automatically moved to a managed tmux background task so the agent is not blocked; completion, timeout, bell, and input-prompt notifications arrive later as [tmux-task notification]. Set backgroundAfter=0 to stay in foreground. If timeout is provided, it is enforced as a hard kill deadline both in foreground and after auto-backgrounding.`,
+      promptSnippet: `Execute bash commands (ls, grep, find, etc.); commands running longer than ${DEFAULT_AUTO_BACKGROUND_SECONDS}s automatically move to a managed tmux background task`,
+      promptGuidelines: [
+        "You can inspect PI_* environment variables for current model and session details.",
+        `Long-running bash commands (>${DEFAULT_AUTO_BACKGROUND_SECONDS}s by default) automatically move to a managed tmux background task; wait for [tmux-task notification] instead of polling with sleep.`,
+      ],
+      parameters: bashToolParameters,
+      outputSchema: bashToolOutputSchema,
+      async execute(toolCallId, params, signal, onUpdate, ctx) {
+        if (params.timeout !== undefined && (!Number.isFinite(params.timeout) || params.timeout <= 0)) {
+          throw new Error("Invalid timeout: must be a finite number of seconds");
+        }
+        if (params.timeout !== undefined && params.timeout * 1000 > MAX_TIMER_MS) {
+          throw new Error(`Invalid timeout: maximum is ${Math.floor(MAX_TIMER_MS / 1000)} seconds`);
+        }
+        const backgroundAfterSeconds = resolveAutoBackgroundSeconds(params.backgroundAfter, process.env);
+        const sessionId = sessionIdFor(ctx);
+        const sessionName = sessionNameFor(ctx);
+        const cwd = ctx.cwd || process.cwd();
+        const shouldStage =
+          backgroundAfterSeconds > 0 &&
+          (params.timeout === undefined || params.timeout > backgroundAfterSeconds) &&
+          !shouldBypassAutoBackground(params.command) &&
+          (await checkTmuxAvailableCached());
 
-    const sessionName = sessionNameFor(ctx);
-    event.input.command = [
-      `export PI_TMUX_SESSION=${JSON.stringify(sessionName)}`,
-      event.input.command,
-    ].join("\n");
-  });
+        const localOps = createLocalBashOperations();
+        const operations = shouldStage
+          ? (runtime.usedStagingSessions.add(sessionId),
+            createTmuxAutoBackgroundOperations({
+              sessionId,
+              sessionName,
+              backgroundAfterSeconds,
+              requestedTaskName: params.taskName,
+              fallbackOps: localOps,
+            }))
+          : localOps;
+
+        const bashDef = createBashToolDefinition(cwd, {
+          operations,
+          spawnHook: ({ command, cwd: spawnCwd, env }) => ({
+            command,
+            cwd: spawnCwd,
+            env: {
+              ...env,
+              PI_TMUX_SESSION: sessionName,
+            },
+          }),
+        });
+
+        try {
+          return await bashDef.execute(
+            toolCallId,
+            { command: params.command, timeout: params.timeout },
+            signal,
+            onUpdate,
+            ctx,
+          );
+        } catch (err) {
+          if (!(err instanceof TmuxAutoBackgroundedError)) {
+            throw err;
+          }
+
+          const { info } = err;
+          const session = ensureManagedSession(ctx);
+          session.bellHookInstalled = true;
+          connectFooterClick(ctx);
+          const existingTask = session.previousSnapshot?.tasks.find((task) => task.windowId === info.windowId);
+          if (!existingTask) {
+            registerStartedTask(ctx, {
+              windowId: info.windowId,
+              windowName: info.taskName,
+              paneId: info.paneId,
+              currentCommand: info.displayCommand,
+              taskCwd: info.cwd,
+              paneStateKnown: true,
+              dead: false,
+              bell: false,
+            });
+            scheduleBackgroundTimeout(session, info, false);
+          } else if (!existingTask.dead) {
+            scheduleBackgroundTimeout(session, info, true);
+          }
+          updateTmuxTasksOverview(ctx, session.previousSnapshot, session.notifiedInputs);
+          void syncPiSessionTitleToTmux(ctx, session);
+          if (ctx.hasUI) {
+            ctx.ui.notify(
+              `tmux task ${info.windowId} (${info.taskName}) moved to background after ${info.backgroundAfterSeconds}s`,
+              "info",
+            );
+          }
+
+          const text = formatAutoBackgroundResult(info);
+          return {
+            content: [{ type: "text", text }],
+            details: {
+              backgrounded: true,
+              session: info.sessionName,
+              windowId: info.windowId,
+              taskName: info.taskName,
+              cwd: info.cwd,
+              elapsedSeconds: info.elapsedSeconds,
+              ...(info.timeoutSeconds !== undefined ? { timeout: info.timeoutSeconds } : {}),
+            },
+            structuredContent: {
+              output: info.outputPreview,
+              truncated: info.outputTruncated,
+              wall_time_seconds: info.elapsedSeconds,
+              backgrounded: true,
+              session: info.sessionName,
+              window_id: info.windowId,
+              task: info.taskName,
+              ...(info.timeoutSeconds !== undefined ? { timeout: info.timeoutSeconds } : {}),
+            },
+          };
+        }
+      },
+    });
+  }
 
   pi.on("tool_result", async (event, ctx) => {
     if (event.toolName !== "bash" || event.isError) return;
+    if ((event.details as { backgrounded?: boolean } | undefined)?.backgrounded) return;
     const output = event.content
       .filter((part): part is { type: "text"; text: string } => part.type === "text")
       .map((part) => part.text)
@@ -620,6 +931,7 @@ export default function (pi: ExtensionAPI) {
         if (!ok) {
           for (const task of snapshot.tasks) session.manuallyKilledWindowIds.delete(task.windowId);
         }
+        clearAllBackgroundTimeouts(session);
         runtime.sessions.delete(session.sessionId);
         const content = ok ? `Killed tmux task session ${sessionName}.` : `Failed to kill tmux task session ${sessionName}.`;
         if (ctx.hasUI) ctx.ui.notify(content, ok ? "info" : "warning");

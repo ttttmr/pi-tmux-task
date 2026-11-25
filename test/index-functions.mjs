@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {
   annotateManualKillEvents,
+  annotateTimeoutEvents,
   firstUserMessageText,
   hasActiveTmuxTasks,
   shouldCleanUpTmuxSessionOnShutdown,
@@ -56,6 +57,22 @@ const mixedEvents = annotateManualKillEvents(
 );
 assert.equal(mixedEvents[0].reason, undefined);
 assert.equal(mixedEvents[1].reason, 'user-killed');
+
+const timedOutWindows = new Map([['@12', 45], ['@13', 90], ['@14', 60]]);
+const timeoutAnnotated = annotateTimeoutEvents(
+  [
+    { type: 'exited', task: { windowId: '@12', windowName: 'api', paneStateKnown: true, dead: true, exitCode: 143, bell: false } },
+    { type: 'disappeared', previous: { windowId: '@13', windowName: 'worker', paneStateKnown: true, dead: false, bell: false } },
+    { type: 'disappeared', previous: { windowId: '@14', windowName: 'killed', paneStateKnown: true, dead: false, bell: false }, reason: 'user-killed' },
+  ],
+  timedOutWindows,
+);
+assert.equal(timeoutAnnotated[0].reason, 'timeout');
+assert.equal(timeoutAnnotated[0].timeoutSeconds, 45);
+assert.equal(timeoutAnnotated[1].reason, 'timeout');
+assert.equal(timeoutAnnotated[1].timeoutSeconds, 90);
+assert.equal(timeoutAnnotated[2].reason, 'user-killed');
+assert.equal(timedOutWindows.size, 0);
 
 function snapshot(tasks, exists = true) {
   return {

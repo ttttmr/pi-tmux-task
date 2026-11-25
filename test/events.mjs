@@ -213,4 +213,28 @@ assert.equal(events.length, 1);
 assert.equal(events[0].type, 'exited');
 assert.equal(formatTmuxTaskEvents(events), `${eventHeader}\ntmux task @1 (web) exited with code 9`);
 
+// timeout-annotated exited and disappeared events
+events = [{ type: 'exited', task: task({ dead: true, exitCode: 143, outputPreview: 'working...\n' }), reason: 'timeout', timeoutSeconds: 60 }];
+assert.equal(
+  formatTmuxTaskEvents(events),
+  `${eventHeader}\ntmux task @1 (web) timed out after 60s and was killed (code 143)\nrecent output:\n  working...`,
+);
+assert.equal(getTmuxTaskEventLevel(events), 'warning');
+
+events = [
+  { type: 'notify', task: task({ dead: true, exitCode: 143, bell: true, bellCount: 1 }) },
+  { type: 'exited', task: task({ dead: true, exitCode: 143, bell: true, bellCount: 1 }), reason: 'timeout', timeoutSeconds: 60 },
+];
+assert.equal(
+  formatTmuxTaskEvents(events),
+  `${eventHeader}\ntmux task @1 (web) sent a terminal notification, then timed out after 60s and was killed (code 143)`,
+);
+
+events = [{ type: 'disappeared', previous: task({ windowId: '@2', windowName: 'api' }), reason: 'timeout', timeoutSeconds: 30 }];
+assert.equal(
+  formatTmuxTaskEvents(events),
+  `${eventHeader}\ntmux task @2 (api) timed out after 30s and was killed`,
+);
+assert.equal(getTmuxTaskEventLevel(events), 'warning');
+
 console.log('event tests passed');

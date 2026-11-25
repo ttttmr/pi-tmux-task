@@ -2,10 +2,10 @@ import type { TmuxSnapshot, TmuxTaskSnapshot } from "../types.ts";
 
 export type TmuxTaskEvent =
   | { type: "started"; task: TmuxTaskSnapshot }
-  | { type: "exited"; task: TmuxTaskSnapshot }
+  | { type: "exited"; task: TmuxTaskSnapshot; reason?: "timeout"; timeoutSeconds?: number }
   | { type: "notify"; task: TmuxTaskSnapshot }
   | { type: "input"; task: TmuxTaskSnapshot; prompt: string }
-  | { type: "disappeared"; previous: TmuxTaskSnapshot; reason?: "user-killed" };
+  | { type: "disappeared"; previous: TmuxTaskSnapshot; reason?: "user-killed" | "timeout"; timeoutSeconds?: number };
 
 function toTaskMap(snapshot: TmuxSnapshot): Map<string, TmuxTaskSnapshot> {
   return new Map(snapshot.tasks.map((task) => [task.windowId, task]));
@@ -165,7 +165,10 @@ export function formatTmuxTaskEvent(event: TmuxTaskEvent): string {
     case "started":
       return `tmux task ${formatTaskRef(event.task)} started`;
     case "exited": {
-      const message = `tmux task ${formatTaskRef(event.task)} exited with ${formatExitCode(event.task.exitCode)}`;
+      const message =
+        event.reason === "timeout" && event.timeoutSeconds !== undefined
+          ? `tmux task ${formatTaskRef(event.task)} timed out after ${event.timeoutSeconds}s and was killed (${formatExitCode(event.task.exitCode)})`
+          : `tmux task ${formatTaskRef(event.task)} exited with ${formatExitCode(event.task.exitCode)}`;
       const preview = formatPreview(event.task.outputPreview);
       return preview ? `${message}\nrecent output:\n${preview}` : message;
     }
@@ -178,6 +181,9 @@ export function formatTmuxTaskEvent(event: TmuxTaskEvent): string {
       return `tmux task ${formatTaskRef(event.task)} is waiting for input: ${event.prompt}`;
     case "disappeared":
       if (event.reason === "user-killed") return `tmux task ${formatTaskRef(event.previous)} disappeared from session after the user manually killed it`;
+      if (event.reason === "timeout" && event.timeoutSeconds !== undefined) {
+        return `tmux task ${formatTaskRef(event.previous)} timed out after ${event.timeoutSeconds}s and was killed`;
+      }
       return `tmux task ${formatTaskRef(event.previous)} disappeared from session`;
   }
 }
@@ -187,7 +193,10 @@ function sameTask(a: TmuxTaskSnapshot, b: TmuxTaskSnapshot): boolean {
 }
 
 function formatNotifyExitEvent(notifyEvent: Extract<TmuxTaskEvent, { type: "notify" }>, exitEvent: Extract<TmuxTaskEvent, { type: "exited" }>): string {
-  const message = `tmux task ${formatTaskRef(exitEvent.task)} sent a terminal notification, then exited with ${formatExitCode(exitEvent.task.exitCode)}`;
+  const message =
+    exitEvent.reason === "timeout" && exitEvent.timeoutSeconds !== undefined
+      ? `tmux task ${formatTaskRef(exitEvent.task)} sent a terminal notification, then timed out after ${exitEvent.timeoutSeconds}s and was killed (${formatExitCode(exitEvent.task.exitCode)})`
+      : `tmux task ${formatTaskRef(exitEvent.task)} sent a terminal notification, then exited with ${formatExitCode(exitEvent.task.exitCode)}`;
   const preview = formatPreview(exitEvent.task.outputPreview ?? notifyEvent.task.outputPreview);
   return preview ? `${message}\nrecent output:\n${preview}` : message;
 }
@@ -238,7 +247,7 @@ export function formatTmuxTaskNotice(events: TmuxTaskEvent[]): string | undefine
 
 export function getTmuxTaskEventLevel(events: TmuxTaskEvent[]): "info" | "warning" | "error" {
   if (events.some((event) => event.type === "input" || event.type === "disappeared")) return "warning";
-  if (events.some((event) => event.type === "exited" && event.task.exitCode !== 0)) return "warning";
+  if (events.some((event) => event.type === "exited" && (event.reason === "timeout" || event.task.exitCode !== 0))) return "warning";
   return "info";
 }
 
