@@ -18,7 +18,7 @@ The package uses `tmux` underneath, but users do not need to manage tmux session
 ## Features
 
 - **Background task convention**: one Pi conversation maps to one tmux task session; one logical task maps to one tmux window.
-- **Auto-backgrounding on timeout**: normal `bash` commands still running after 30s (configurable via `backgroundAfter` or `PI_TMUX_AUTO_BG_SECONDS`, set `0` to disable) automatically move into a managed tmux background task with live PTY preserved—so interactive prompts (`[y/N]`, `password:`, etc.) still trigger notifications and can be answered via `tmux send-keys`.
+- **Auto-backgrounding on timeout**: normal `bash` commands still running after 30s (configurable only via the `PI_TMUX_AUTO_BG_SECONDS` environment variable, set `0` to disable; not a model-facing tool parameter) automatically move into a managed tmux background task with live PTY preserved—so interactive prompts (`[y/N]`, `password:`, etc.) still trigger notifications and can be answered via `tmux send-keys`.
 - **Task notifications**: task exit, terminal bell, input wait, or unexpected disappearance can notify the active Pi conversation.
 - **Task inspection and management**: `/tmux-tasks` shows tasks, previews output, prunes exited task windows, and can kill tasks.
 - **Conversation isolation**: different Pi conversations use different task sessions.

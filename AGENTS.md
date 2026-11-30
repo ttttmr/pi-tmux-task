@@ -106,7 +106,7 @@ Behavior:
 - `project-slug` is derived from the basename of `ctx.cwd`.
 - `session-id` is the full Pi session id.
 - Since `project-slug` uses only the basename, historical-session cleanup/notice behavior is best-effort by project slug, not strict absolute-path ownership.
-- The extension overrides the built-in `bash` tool to inject `PI_TMUX_SESSION` in `env` and automatically move commands still running after `backgroundAfter` seconds (default `30s`, env override `PI_TMUX_AUTO_BG_SECONDS`, set `0` to disable) from a hidden staging tmux session (`_pi-tmux-stage-<session-id>`) into `$PI_TMUX_SESSION` via `tmux move-window`, preserving the live PTY and interactive `send-keys` support.
+- The extension overrides the built-in `bash` tool to inject `PI_TMUX_SESSION` in `env` and automatically move commands still running after a fixed threshold (default `30s`, configured only via env `PI_TMUX_AUTO_BG_SECONDS`, set `0` to disable; deliberately not a model-facing tool parameter because models used large per-call values to block in the foreground) from a hidden staging tmux session (`_pi-tmux-stage-<session-id>`) into `$PI_TMUX_SESSION` via `tmux move-window`, preserving the live PTY and interactive `send-keys` support.
 - The task helper runs tasks from the directory where it is invoked, so a command can `cd` into a worktree or subdirectory before calling the helper.
 - The task helper explicitly exports the same `PI_TMUX_SESSION` inside task panes so they do not inherit stale tmux server environment values.
 

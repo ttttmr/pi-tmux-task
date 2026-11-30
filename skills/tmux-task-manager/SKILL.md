@@ -19,7 +19,7 @@ Use this skill for work that should keep running instead of blocking the convers
 
 If the work is long, recurring, or something you would otherwise wait or poll for, it belongs here — unless the user explicitly asked to run it in the foreground or with a non-tmux mechanism. Pi sends a `[tmux-task notification]` when the task finishes, rings, blocks on input, or disappears.
 
-Note: normal `bash` tool calls also automatically move into a managed tmux background task if they are still running after 30 seconds by default (`backgroundAfter`, or `PI_TMUX_AUTO_BG_SECONDS`; set `backgroundAfter: 0` to keep a command in the foreground). Prefer `tmux-task-run.sh` up front when you already know work is long-running or want a stable named task slot immediately.
+Note: normal `bash` tool calls also automatically move into a managed tmux background task if they are still running after a fixed threshold (30 seconds by default, configured by the user via `PI_TMUX_AUTO_BG_SECONDS`). When that happens, end the turn and wait for the `[tmux-task notification]`; do not block on the result in the foreground. Prefer `tmux-task-run.sh` up front when you already know work is long-running or want a stable named task slot immediately.
 
 ## Start a task
 

@@ -17,7 +17,6 @@ import {
   parseDoneFileContent,
   pickUniqueTaskName,
   resolveAutoBackgroundSeconds,
-  resolveDefaultAutoBackgroundSeconds,
   resolveSignalExitCode,
   sanitizeTaskName,
   shouldBypassAutoBackground,
@@ -31,19 +30,12 @@ import extension from "../src/index.ts";
 // --- Pure unit tests ---
 
 assert.equal(DEFAULT_AUTO_BACKGROUND_SECONDS, 30);
-assert.equal(resolveDefaultAutoBackgroundSeconds({}), DEFAULT_AUTO_BACKGROUND_SECONDS);
-assert.equal(resolveDefaultAutoBackgroundSeconds({ PI_TMUX_AUTO_BG_SECONDS: "25" }), 25);
-assert.equal(resolveDefaultAutoBackgroundSeconds({ PI_TMUX_AUTO_BG_SECONDS: "0" }), 0);
-assert.equal(resolveDefaultAutoBackgroundSeconds({ PI_TMUX_AUTO_BG_SECONDS: "-5" }), DEFAULT_AUTO_BACKGROUND_SECONDS);
-assert.equal(resolveDefaultAutoBackgroundSeconds({ PI_TMUX_AUTO_BG_SECONDS: "abc" }), DEFAULT_AUTO_BACKGROUND_SECONDS);
-assert.equal(resolveDefaultAutoBackgroundSeconds({ PI_TMUX_AUTO_BG_SECONDS: "99999999" }), DEFAULT_AUTO_BACKGROUND_SECONDS);
-
-assert.equal(resolveAutoBackgroundSeconds(undefined, { PI_TMUX_AUTO_BG_SECONDS: "12" }), 12);
-assert.equal(resolveAutoBackgroundSeconds(0, { PI_TMUX_AUTO_BG_SECONDS: "12" }), 0);
-assert.equal(resolveAutoBackgroundSeconds(3, {}), 3);
-assert.throws(() => resolveAutoBackgroundSeconds(-1, {}), /Invalid backgroundAfter/);
-assert.throws(() => resolveAutoBackgroundSeconds(Number.NaN, {}), /Invalid backgroundAfter/);
-assert.throws(() => resolveAutoBackgroundSeconds(Number.POSITIVE_INFINITY, {}), /Invalid backgroundAfter/);
+assert.equal(resolveAutoBackgroundSeconds({}), DEFAULT_AUTO_BACKGROUND_SECONDS);
+assert.equal(resolveAutoBackgroundSeconds({ PI_TMUX_AUTO_BG_SECONDS: "25" }), 25);
+assert.equal(resolveAutoBackgroundSeconds({ PI_TMUX_AUTO_BG_SECONDS: "0" }), 0);
+assert.equal(resolveAutoBackgroundSeconds({ PI_TMUX_AUTO_BG_SECONDS: "-5" }), DEFAULT_AUTO_BACKGROUND_SECONDS);
+assert.equal(resolveAutoBackgroundSeconds({ PI_TMUX_AUTO_BG_SECONDS: "abc" }), DEFAULT_AUTO_BACKGROUND_SECONDS);
+assert.equal(resolveAutoBackgroundSeconds({ PI_TMUX_AUTO_BG_SECONDS: "99999999" }), DEFAULT_AUTO_BACKGROUND_SECONDS);
 
 assert.equal(shouldBypassAutoBackground(""), true);
 assert.equal(shouldBypassAutoBackground("/path/to/tmux-task-run.sh api -- 'npm run dev'"), true);
@@ -436,6 +428,13 @@ try {
     assert.ok(bashTool, "extension must register bash tool override");
     assert.equal(bashTool.renderCall, undefined, "should inherit built-in renderCall");
     assert.equal(bashTool.renderResult, undefined, "should inherit built-in renderResult");
+    // The auto-background threshold is fixed extension configuration, never a model-facing parameter.
+    assert.equal(bashTool.parameters.properties.backgroundAfter, undefined, "backgroundAfter must not be a tool parameter");
+    assert.ok(!bashTool.description.includes("backgroundAfter"));
+    const previousAutoBgEnv = process.env.PI_TMUX_AUTO_BG_SECONDS;
+    const setAutoBg = (seconds) => {
+      process.env.PI_TMUX_AUTO_BG_SECONDS = String(seconds);
+    };
 
     const extSessionId = `ext-${process.pid}-${Date.now()}`;
     const otherSessionId = `ext-other-${process.pid}-${Date.now()}`;
@@ -465,9 +464,10 @@ try {
       await startHandler({}, fakeCtx);
 
       // Fast foreground command via overridden bash tool
+      setAutoBg(5);
       const fast = await bashTool.execute(
         "tc-1",
-        { command: "echo hi && echo \"$PI_TMUX_SESSION\"", backgroundAfter: 5 },
+        { command: "echo hi && echo \"$PI_TMUX_SESSION\"" },
         undefined,
         undefined,
         fakeCtx,
@@ -477,10 +477,12 @@ try {
       assert.ok(fast.content[0].text.includes(extSessionId));
       assert.equal(fast.structuredContent.exit_code, 0);
 
-      // Slow command auto-backgrounds cleanly (non-error result + status updated + notice emitted + session title synced)
+      // Slow command auto-backgrounds cleanly (non-error result + status updated + notice emitted + session title synced).
+      // A stray model-supplied backgroundAfter (as seen in old transcripts) is ignored; only the configured threshold applies.
+      setAutoBg(0.5);
       const promoted = await bashTool.execute(
         "tc-2",
-        { command: "echo starting; sleep 3", backgroundAfter: 0.5, taskName: "ext-slow" },
+        { command: "echo starting; sleep 3", backgroundAfter: 3500, taskName: "ext-slow" },
         undefined,
         undefined,
         fakeCtx,
@@ -503,10 +505,11 @@ try {
       ).trim();
       assert.equal(syncedTitle, "auto-bg-test");
 
-      // Bypass with backgroundAfter: 0 runs synchronously past 0.5s without backgrounding
+      // PI_TMUX_AUTO_BG_SECONDS=0 disables auto-backgrounding: runs synchronously past 0.5s
+      setAutoBg(0);
       const syncResult = await bashTool.execute(
         "tc-3",
-        { command: "sleep 0.6 && echo sync-ok", backgroundAfter: 0 },
+        { command: "sleep 0.6 && echo sync-ok" },
         undefined,
         undefined,
         fakeCtx,
@@ -517,11 +520,12 @@ try {
       assert.equal(syncResult.structuredContent.backgrounded, undefined);
 
       // timeout <= backgroundAfter: hard-killed in foreground before backgroundAfter is ever reached
+      setAutoBg(2);
       await assert.rejects(
         () =>
           bashTool.execute(
             "tc-4",
-            { command: "sleep 5", timeout: 0.4, backgroundAfter: 2 },
+            { command: "sleep 5", timeout: 0.4 },
             undefined,
             undefined,
             fakeCtx,
@@ -537,9 +541,10 @@ try {
 
       // timeout > backgroundAfter (finishes before timeout): promotes to background with timeout metadata,
       // then completes normally with exit code 0 instead of timing out
+      setAutoBg(0.25);
       const bgFinishBeforeTimeout = await bashTool.execute(
         "tc-5a",
-        { command: "echo bg-start; sleep 0.6; echo bg-ok", timeout: 8, backgroundAfter: 0.25, taskName: "bg-ok" },
+        { command: "echo bg-start; sleep 0.6; echo bg-ok", timeout: 8, taskName: "bg-ok" },
         undefined,
         undefined,
         fakeCtx,
@@ -553,7 +558,7 @@ try {
       // then gets auto-killed when timeout elapses, keeps remain-on-exit window, and notifies via poller
       const bgWillTimeout = await bashTool.execute(
         "tc-5b",
-        { command: "echo before-timeout; sleep 15", timeout: 0.9, backgroundAfter: 0.25, taskName: "bg-timeout" },
+        { command: "echo before-timeout; sleep 15", timeout: 0.9, taskName: "bg-timeout" },
         undefined,
         undefined,
         fakeCtx,
@@ -606,7 +611,8 @@ try {
           getSessionId: () => otherSessionId,
         },
       };
-      await bashTool.execute("tc-6", { command: "echo other", backgroundAfter: 5 }, undefined, undefined, otherCtx);
+      setAutoBg(5);
+      await bashTool.execute("tc-6", { command: "echo other" }, undefined, undefined, otherCtx);
       // Create a dummy leftover staging session for otherSessionId to confirm quit kills it
       execFileSync("tmux", ["new-session", "-d", "-s", otherStagingSession, "sleep 30"]);
       assert.equal(await tmuxHasSession(otherStagingSession), true);
@@ -615,6 +621,8 @@ try {
       await shutdownHandler({ reason: "quit" }, fakeCtx);
       assert.equal(await tmuxHasSession(otherStagingSession), false, "quit must clean up all tracked staging sessions");
     } finally {
+      if (previousAutoBgEnv === undefined) delete process.env.PI_TMUX_AUTO_BG_SECONDS;
+      else process.env.PI_TMUX_AUTO_BG_SECONDS = previousAutoBgEnv;
       const shutdownHandler = handlers.get("session_shutdown");
       await shutdownHandler?.({ reason: "quit" }, fakeCtx).catch(() => {});
       await tmuxKillSession(otherStagingSession);

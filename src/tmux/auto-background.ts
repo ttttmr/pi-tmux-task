@@ -138,23 +138,18 @@ export function computeStagingSessionName(sessionId: string): string {
 
 export const MAX_TIMER_MS = 2_147_483_647;
 
-export function resolveDefaultAutoBackgroundSeconds(env: NodeJS.ProcessEnv = process.env): number {
+/**
+ * Auto-background threshold for the overridden `bash` tool. This is extension configuration only
+ * (`PI_TMUX_AUTO_BG_SECONDS`, `0` disables); it is intentionally not a model-facing tool parameter,
+ * because models used a large per-call value to block in the foreground instead of waiting for
+ * `[tmux-task notification]`.
+ */
+export function resolveAutoBackgroundSeconds(env: NodeJS.ProcessEnv = process.env): number {
   const raw = env[AUTO_BACKGROUND_ENV_VAR]?.trim();
   if (!raw) return DEFAULT_AUTO_BACKGROUND_SECONDS;
   const parsed = Number(raw);
   if (!Number.isFinite(parsed) || parsed < 0 || parsed * 1000 > MAX_TIMER_MS) return DEFAULT_AUTO_BACKGROUND_SECONDS;
   return parsed;
-}
-
-export function resolveAutoBackgroundSeconds(requested: number | undefined, env: NodeJS.ProcessEnv = process.env): number {
-  if (requested === undefined) return resolveDefaultAutoBackgroundSeconds(env);
-  if (!Number.isFinite(requested) || requested < 0) {
-    throw new Error("Invalid backgroundAfter: must be a non-negative number of seconds");
-  }
-  if (requested * 1000 > MAX_TIMER_MS) {
-    throw new Error(`Invalid backgroundAfter: maximum is ${Math.floor(MAX_TIMER_MS / 1000)} seconds`);
-  }
-  return requested;
 }
 
 export function normalizeDisplayCommand(command: string): string {

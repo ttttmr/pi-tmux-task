@@ -26,7 +26,6 @@ import {
 } from "./tmux/commands.ts";
 import {
   type AutoBackgroundedTaskInfo,
-  DEFAULT_AUTO_BACKGROUND_SECONDS,
   MAX_TIMER_MS,
   TmuxAutoBackgroundedError,
   computeStagingSessionName,
@@ -120,11 +119,6 @@ const bashToolParameters = Type.Object({
     Type.Number({
       description:
         "Hard timeout in seconds (optional, kills the command if exceeded — enforced both in foreground and after auto-backgrounding)",
-    }),
-  ),
-  backgroundAfter: Type.Optional(
-    Type.Number({
-      description: `Seconds to wait in foreground before automatically moving a still-running command to a managed tmux background task (default: ${DEFAULT_AUTO_BACKGROUND_SECONDS}; set 0 to disable auto-backgrounding and keep in foreground)`,
     }),
   ),
   taskName: Type.Optional(
@@ -720,14 +714,25 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_settled", async (_event, ctx) => markAgentTurn(ctx, false));
 
   if (typeof pi.registerTool === "function") {
+    // Fixed extension configuration (PI_TMUX_AUTO_BG_SECONDS), not a model-facing parameter.
+    const configuredAutoBackgroundSeconds = resolveAutoBackgroundSeconds(process.env);
+    const autoBackgroundEnabled = configuredAutoBackgroundSeconds > 0;
     pi.registerTool({
       name: "bash",
       label: "bash",
-      description: `Execute a bash command in the current working directory. Returns stdout and stderr (truncated to last 2000 lines or 50KB). Commands still running after backgroundAfter seconds (default ${DEFAULT_AUTO_BACKGROUND_SECONDS}s) are automatically moved to a managed tmux background task so the agent is not blocked; completion, timeout, bell, and input-prompt notifications arrive later as [tmux-task notification]. Set backgroundAfter=0 to stay in foreground. If timeout is provided, it is enforced as a hard kill deadline both in foreground and after auto-backgrounding.`,
-      promptSnippet: `Execute bash commands (ls, grep, find, etc.); commands running longer than ${DEFAULT_AUTO_BACKGROUND_SECONDS}s automatically move to a managed tmux background task`,
+      description: autoBackgroundEnabled
+        ? `Execute a bash command in the current working directory. Returns stdout and stderr (truncated to last 2000 lines or 50KB). Commands still running after ${configuredAutoBackgroundSeconds}s are automatically moved to a managed tmux background task so the agent is not blocked; completion, timeout, bell, and input-prompt notifications arrive later as [tmux-task notification]. If timeout is provided, it is enforced as a hard kill deadline both in foreground and after auto-backgrounding.`
+        : "Execute a bash command in the current working directory. Returns stdout and stderr (truncated to last 2000 lines or 50KB). If timeout is provided, it is enforced as a hard kill deadline.",
+      promptSnippet: autoBackgroundEnabled
+        ? `Execute bash commands (ls, grep, find, etc.); commands running longer than ${configuredAutoBackgroundSeconds}s automatically move to a managed tmux background task`
+        : "Execute bash commands (ls, grep, find, etc.)",
       promptGuidelines: [
         "You can inspect PI_* environment variables for current model and session details.",
-        `Long-running bash commands (>${DEFAULT_AUTO_BACKGROUND_SECONDS}s by default) automatically move to a managed tmux background task; wait for [tmux-task notification] instead of polling with sleep.`,
+        ...(autoBackgroundEnabled
+          ? [
+              `Long-running bash commands (>${configuredAutoBackgroundSeconds}s) automatically move to a managed tmux background task; wait for [tmux-task notification] instead of polling with sleep.`,
+            ]
+          : []),
       ],
       parameters: bashToolParameters,
       outputSchema: bashToolOutputSchema,
@@ -738,7 +743,7 @@ export default function (pi: ExtensionAPI) {
         if (params.timeout !== undefined && params.timeout * 1000 > MAX_TIMER_MS) {
           throw new Error(`Invalid timeout: maximum is ${Math.floor(MAX_TIMER_MS / 1000)} seconds`);
         }
-        const backgroundAfterSeconds = resolveAutoBackgroundSeconds(params.backgroundAfter, process.env);
+        const backgroundAfterSeconds = resolveAutoBackgroundSeconds(process.env);
         const sessionId = sessionIdFor(ctx);
         const sessionName = sessionNameFor(ctx);
         const cwd = ctx.cwd || process.cwd();
