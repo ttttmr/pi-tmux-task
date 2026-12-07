@@ -18,7 +18,7 @@ The package uses `tmux` underneath, but users do not need to manage tmux session
 ## Features
 
 - **Background task convention**: one Pi conversation maps to one tmux task session; one logical task maps to one tmux window.
-- **Auto-backgrounding on timeout**: normal `bash` commands still running after 30s (configurable only via the `PI_TMUX_AUTO_BG_SECONDS` environment variable, set `0` to disable; not a model-facing tool parameter) automatically move into a managed tmux background task with live PTY preserved—so interactive prompts (`[y/N]`, `password:`, etc.) still trigger notifications and can be answered via `tmux send-keys`.
+- **Auto-backgrounding on timeout**: normal `bash` commands still running after 30s (configurable via `autoBackgroundSeconds` / `PI_TMUX_AUTO_BG_SECONDS`, see [Configuration](#configuration); `0` disables; not a model-facing tool parameter) automatically move into a managed tmux background task with live PTY preserved—so interactive prompts (`[y/N]`, `password:`, etc.) still trigger notifications and can be answered via `tmux send-keys`.
 - **Task notifications**: task exit, terminal bell, input wait, or unexpected disappearance can notify the active Pi conversation.
 - **Task inspection and management**: `/tmux-tasks` shows tasks, previews output, prunes exited task windows, and can kill tasks.
 - **Conversation isolation**: different Pi conversations use different task sessions.
@@ -91,6 +91,34 @@ Kill all background tasks for the current conversation:
 ```text
 /tmux-tasks kill-all
 ```
+
+## Configuration
+
+The extension reads its own `tmux-task.json` (not Pi's `settings.json`) from two optional places:
+
+- global: `~/.pi/agent/tmux-task.json` (Pi's agent directory; respects `PI_CODING_AGENT_DIR`);
+- project: `.pi/tmux-task.json` in the directory where Pi starts. Like Pi's other project configuration, it is read only for trusted projects; an untrusted project's file is ignored with a warning.
+
+```json
+{
+  "notificationDelivery": "steer",
+  "autoBackgroundSeconds": 60
+}
+```
+
+| Key | Environment variable | Default | Meaning |
+|---|---|---|---|
+| `notificationDelivery` | `PI_TMUX_NOTIFICATION_DELIVERY` | `followUp` | When task notifications reach a busy agent (see below). Both values wake an idle agent. |
+| `autoBackgroundSeconds` | `PI_TMUX_AUTO_BG_SECONDS` | `30` | Seconds before a still-running `bash` call moves into a background task; `0` disables. |
+
+Precedence per key: environment variable > project file > global file > default. A missing key or `{}` inherits the next layer. Invalid JSON, unknown keys, and invalid values produce a warning with the file path (or variable name) and are ignored; other valid values still apply. Files are read at session start and on `/reload`; environment variables are read when used.
+
+Notification timing while Pi is working:
+
+- `followUp`: delivered when the current agent chain would stop (no more tool calls).
+- `steer`: delivered after the current assistant turn's tool batch, before the next model call. It does not interrupt token streaming or a running command, but the agent sees the notification while it is still mid-task.
+
+`nextTurn` is not offered, because it would not wake the agent. Changing the timing does not retract notifications that are already queued.
 
 ## Installation
 

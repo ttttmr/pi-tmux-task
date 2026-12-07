@@ -101,7 +101,7 @@ Delivery:
 - UI status: updated
 - UI notice: no
 - conversation message: yes
-- agent turn: yes, as `followUp`
+- agent turn: yes, configured `followUp` (default) or `steer`
 
 Messages:
 
@@ -128,7 +128,7 @@ Delivery:
 - UI status: updated
 - UI notice: no
 - conversation message: yes
-- agent turn: yes, as `followUp`
+- agent turn: yes, configured `followUp` (default) or `steer`
 
 Message:
 
@@ -171,7 +171,7 @@ Delivery:
 - UI status: updated
 - UI notice: no
 - conversation message: yes
-- agent turn: yes, as `followUp`
+- agent turn: yes, configured `followUp` (default) or `steer`
 
 Message:
 
@@ -196,7 +196,7 @@ Delivery:
 - UI status: updated
 - UI notice: no
 - conversation message: yes
-- agent turn: yes, as `followUp`
+- agent turn: yes, configured `followUp` (default) or `steer`
 
 Messages:
 
@@ -223,7 +223,7 @@ Delivery matrix:
 | Event set | Delivery | Triggers agent turn? |
 |---|---|---|
 | only `started` | `ctx.ui.notify(...)` | No |
-| `exited` / `notify` / `input` / `disappeared` | `pi.sendMessage(...)` with `[tmux-task notification]` | Yes, as `followUp` |
+| `exited` / `notify` / `input` / `disappeared` | `pi.sendMessage(...)` with `[tmux-task notification]` | Yes, configured `followUp` (default) or `steer` |
 | historical active sessions at startup | `ctx.ui.notify(...)`, enriched with the Pi session title stored in tmux (`@pi_session_title`) when available | No |
 | stale inactive cleanup at startup | `ctx.ui.notify(...)` | No |
 | `/tmux-tasks` TUI actions | panel UI or `ctx.ui.notify(...)` | No |
@@ -244,17 +244,17 @@ Conversation-visible task event messages include:
 }
 ```
 
-The `followUp` delivery mode means task events do not interrupt an active agent turn; they are handled after the current work finishes.
+Delivery comes from `notificationDelivery` (`PI_TMUX_NOTIFICATION_DELIVERY` > trusted project `.pi/tmux-task.json` > global `tmux-task.json` > `followUp`; see the [README configuration section](../README.md#configuration)). Both modes pass `triggerTurn: true` for conversation-visible events and start a turn when idle. While busy, `followUp` is consumed when the agent chain would stop; `steer` after the current tool batch, before the next model call. Neither interrupts token streaming or a running command. `nextTurn` is intentionally not exposed. The T3 keepalive message always uses `followUp`.
 
 ## Event matrix
 
 | Event | Trigger summary | UI status | UI notice | Conversation message | Agent turn |
 |---|---|---:|---:|---:|---:|
 | `started` | new live `windowId` | yes | yes | no | no |
-| `exited` | task becomes dead | yes | no | yes | yes, follow-up |
-| `notify` | bell count/flag changes | yes | no | yes | yes, follow-up |
-| `input` | stable prompt across polls | yes | no | yes | yes, follow-up |
-| `disappeared` | live window disappears | yes | no | yes | yes, follow-up |
+| `exited` | task becomes dead | yes | no | yes | yes, configured delivery |
+| `notify` | bell count/flag changes | yes | no | yes | yes, configured delivery |
+| `input` | stable prompt across polls | yes | no | yes | yes, configured delivery |
+| `disappeared` | live window disappears | yes | no | yes | yes, configured delivery |
 
 ## Important edge cases
 

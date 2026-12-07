@@ -138,18 +138,26 @@ export function computeStagingSessionName(sessionId: string): string {
 
 export const MAX_TIMER_MS = 2_147_483_647;
 
+/** A valid auto-background threshold in seconds (`0` disables), or `undefined`. */
+export function parseAutoBackgroundSeconds(value: number): number | undefined {
+  if (!Number.isFinite(value) || value < 0 || value * 1000 > MAX_TIMER_MS) return undefined;
+  return value;
+}
+
 /**
- * Auto-background threshold for the overridden `bash` tool. This is extension configuration only
- * (`PI_TMUX_AUTO_BG_SECONDS`, `0` disables); it is intentionally not a model-facing tool parameter,
+ * Auto-background threshold for the overridden `bash` tool from `PI_TMUX_AUTO_BG_SECONDS` alone.
+ * The full precedence (env > project/global `tmux-task.json` > default) lives in `src/config.ts`.
+ * This is extension configuration only; it is intentionally not a model-facing tool parameter,
  * because models used a large per-call value to block in the foreground instead of waiting for
  * `[tmux-task notification]`.
  */
-export function resolveAutoBackgroundSeconds(env: NodeJS.ProcessEnv = process.env): number {
+export function resolveAutoBackgroundSeconds(
+  env: NodeJS.ProcessEnv = process.env,
+  fallback = DEFAULT_AUTO_BACKGROUND_SECONDS,
+): number {
   const raw = env[AUTO_BACKGROUND_ENV_VAR]?.trim();
-  if (!raw) return DEFAULT_AUTO_BACKGROUND_SECONDS;
-  const parsed = Number(raw);
-  if (!Number.isFinite(parsed) || parsed < 0 || parsed * 1000 > MAX_TIMER_MS) return DEFAULT_AUTO_BACKGROUND_SECONDS;
-  return parsed;
+  if (!raw) return fallback;
+  return parseAutoBackgroundSeconds(Number(raw)) ?? fallback;
 }
 
 export function normalizeDisplayCommand(command: string): string {

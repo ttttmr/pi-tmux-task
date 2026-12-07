@@ -67,6 +67,7 @@ This repository is a **Pi extension package** for Pi-session-scoped background t
 - `skills/tmux-task-manager/tmux-task-run.sh`: helper to start or rerun a named task slot with injected `PI_TMUX_SESSION` and `remain-on-exit`.
 - `src/index.ts`: extension entry point; wires session lifecycle, `bash` tool override (env injection + auto-backgrounding), polling, notifications, and `/tmux-tasks` command.
 - `src/context.ts`: session-name computation logic shared by runtime/tests.
+- `src/config.ts`: extension configuration (`notificationDelivery`, `autoBackgroundSeconds`): env > trusted project `.pi/tmux-task.json` > global `<agent dir>/tmux-task.json` > defaults; files load on `session_start`/`/reload`, invalid values warn and are ignored.
 - `src/tmux/auto-background.ts`: tmux staging and seamless promotion of foreground `bash` calls that exceed the threshold (default 30s).
 - `src/tmux/commands.ts`: tmux subprocess wrappers.
 - `src/tmux/parse.ts`: parsing of `list-windows` / `list-panes` output.
@@ -90,7 +91,7 @@ Important conventions encoded by the skill:
 - Give tasks concise but meaningful stable names like `frontend-dev`, `api-server`, `worker-sync`, `scan-deps`, `tests-watch`.
 - When rerunning the same task, prefer reusing the existing task slot so the `window_id` stays stable when possible; replace the slot only when reuse is not practical.
 - The same skill also covers delayed and recurring background work, such as "continue this in 10 minutes" or "check this every 10 minutes and notify me".
-- Waiting is part of the task, not the agent turn: foreground `sleep` polling is forbidden, the only exception is a single ~5s startup grace check in the launch call or the call immediately after it. Completion is observed through `[tmux-task notification]` — a follow-up that starts a new turn after the current turn ends (or immediately when the session is idle) — or through a wait/follow-up loop placed inside the managed task.
+- Waiting is part of the task, not the agent turn: foreground `sleep` polling is forbidden, the only exception is a single ~5s startup grace check in the launch call or the call immediately after it. Completion is observed through `[tmux-task notification]` — a follow-up by default (or `steer`, between tool calls, when configured) that wakes an idle session — or through a wait/follow-up loop placed inside the managed task.
 - Use tmux as the underlying runtime and inspection mechanism when needed.
 - Intended trigger boundary: long-running background task handling and waiting on long-running work should trigger it; generic tmux help, generic shell `sleep` questions, and short foreground commands should not.
 
@@ -106,7 +107,7 @@ Behavior:
 - `project-slug` is derived from the basename of `ctx.cwd`.
 - `session-id` is the full Pi session id.
 - Since `project-slug` uses only the basename, historical-session cleanup/notice behavior is best-effort by project slug, not strict absolute-path ownership.
-- The extension overrides the built-in `bash` tool to inject `PI_TMUX_SESSION` in `env` and automatically move commands still running after a fixed threshold (default `30s`, configured only via env `PI_TMUX_AUTO_BG_SECONDS`, set `0` to disable; deliberately not a model-facing tool parameter because models used large per-call values to block in the foreground) from a hidden staging tmux session (`_pi-tmux-stage-<session-id>`) into `$PI_TMUX_SESSION` via `tmux move-window`, preserving the live PTY and interactive `send-keys` support.
+- The extension overrides the built-in `bash` tool to inject `PI_TMUX_SESSION` in `env` and automatically move commands still running after a fixed threshold (default `30s`, configured via `autoBackgroundSeconds` in `tmux-task.json` or env `PI_TMUX_AUTO_BG_SECONDS`, set `0` to disable; deliberately not a model-facing tool parameter because models used large per-call values to block in the foreground) from a hidden staging tmux session (`_pi-tmux-stage-<session-id>`) into `$PI_TMUX_SESSION` via `tmux move-window`, preserving the live PTY and interactive `send-keys` support.
 - The task helper runs tasks from the directory where it is invoked, so a command can `cd` into a worktree or subdirectory before calling the helper.
 - The task helper explicitly exports the same `PI_TMUX_SESSION` inside task panes so they do not inherit stale tmux server environment values.
 
@@ -179,7 +180,7 @@ Notification behavior:
   - `tmux task @12 (frontend-dev) is waiting for input: Proceed? [y/N]`
   - `tmux task @12 (frontend-dev) disappeared from session`
 - Suppress `started` messages from the conversation; task launch success is expected to be visible in the initiating tool output.
-- Events sent to the conversation are posted with `pi.sendMessage(...)` and auto-trigger an agent turn (as a follow-up while a turn is running; immediately when idle).
+- Events sent to the conversation are posted with `pi.sendMessage(...)` and auto-trigger an agent turn (configured `notificationDelivery`: `followUp` by default or `steer` while a turn is running; immediately when idle).
 - `started` events are surfaced only as UI notices.
 - Input-waiting notifications are deduplicated to avoid repeated spam.
 - Note: `disappeared` means the previously observed tmux window is gone from the session; it is a window-level disappearance, not necessarily a normal process exit.
