@@ -1,3 +1,4 @@
+import type { NotificationDelivery } from "../config.ts";
 import type { TmuxSnapshot, TmuxTaskSnapshot } from "../types.ts";
 
 export type TmuxTaskEvent =
@@ -269,9 +270,12 @@ export function shouldTriggerTurnForTmuxTaskEvents(events: TmuxTaskEvent[]): boo
   return visibleEvents.length > 0;
 }
 
-export function getTmuxTaskMessageOptions(events: TmuxTaskEvent[]): { triggerTurn: boolean; deliverAs: "followUp" } {
+export function getTmuxTaskMessageOptions(
+  events: TmuxTaskEvent[],
+  delivery: NotificationDelivery = "followUp",
+): { triggerTurn: boolean; deliverAs: NotificationDelivery } {
   return {
     triggerTurn: shouldTriggerTurnForTmuxTaskEvents(events),
-    deliverAs: "followUp",
+    deliverAs: delivery,
   };
 }

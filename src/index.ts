@@ -4,6 +4,13 @@ import { Type } from "typebox";
 import type { TmuxSnapshot, TmuxTaskSnapshot } from "./types.ts";
 import { computeTmuxSessionName, projectSlugForPath } from "./context.ts";
 import {
+  formatTmuxTaskConfigWarnings,
+  loadTmuxTaskFileConfig,
+  resolveTmuxTaskConfig,
+  type TmuxTaskConfig,
+  type TmuxTaskConfigLayer,
+} from "./config.ts";
+import {
   type TmuxTaskEvent,
   diffTmuxSnapshots,
   filterRepeatedInputEvents,
@@ -31,7 +38,6 @@ import {
   computeStagingSessionName,
   createTmuxAutoBackgroundOperations,
   formatAutoBackgroundResult,
-  resolveAutoBackgroundSeconds,
   shouldBypassAutoBackground,
 } from "./tmux/auto-background.ts";
 import { collectTmuxSnapshot } from "./tmux/snapshot.ts";
@@ -94,6 +100,8 @@ type RuntimeState = {
   usedStagingSessions: Set<string>;
   /** Cached once tmux is confirmed available; re-probed if previously false. */
   tmuxAvailable: boolean;
+  /** Merged global/project `tmux-task.json` values, loaded on session_start; env overrides per use. */
+  fileConfig: TmuxTaskConfigLayer;
 };
 
 const RUNTIME_KEY = "__pi_tmux_task_runtime__";
@@ -106,12 +114,23 @@ const runtime = ((globalThis as Record<string, unknown>)[RUNTIME_KEY] ??= {
   pollGeneration: 0,
   usedStagingSessions: new Set<string>(),
   tmuxAvailable: false,
+  fileConfig: {},
 }) as RuntimeState;
 // A runtime created by an older version of this extension lacks newer fields.
 runtime.agentTurns ??= new Map<string, AgentTurnState>();
 runtime.pollGeneration ??= 0;
 runtime.usedStagingSessions ??= new Set<string>();
 runtime.tmuxAvailable ??= false;
+runtime.fileConfig ??= {};
+
+function currentTmuxTaskConfig(): TmuxTaskConfig {
+  return resolveTmuxTaskConfig(runtime.fileConfig, process.env).config;
+}
+
+function isProjectTrusted(ctx: ExtensionContext): boolean {
+  // Pi honors project-local configuration only after trust; hosts without the API have no trust gate.
+  return typeof ctx.isProjectTrusted === "function" ? ctx.isProjectTrusted() : true;
+}
 
 const bashToolParameters = Type.Object({
   command: Type.String({ description: "Shell command to execute" }),
@@ -556,7 +575,7 @@ async function handleActiveSnapshot(pi: ExtensionAPI, ctx: ExtensionContext, ses
           events: events.map(eventDetails),
         },
       },
-      getTmuxTaskMessageOptions(events),
+      getTmuxTaskMessageOptions(events, currentTmuxTaskConfig().notificationDelivery),
     );
     // The event message already wakes the agent, so it doubles as the keepalive.
     return;
@@ -677,6 +696,12 @@ export default function (pi: ExtensionAPI) {
   });
   pi.on("session_start", async (_event, ctx) => {
     connectFooterClick(ctx);
+    const loaded = await loadTmuxTaskFileConfig({ cwd: ctx.cwd, projectTrusted: isProjectTrusted(ctx) });
+    runtime.fileConfig = loaded.layer;
+    const { config, warnings } = resolveTmuxTaskConfig(runtime.fileConfig, process.env);
+    const configWarning = formatTmuxTaskConfigWarnings([...loaded.warnings, ...warnings]);
+    if (configWarning) ctx.ui.notify(configWarning, "warning");
+    syncBashTool(config.autoBackgroundSeconds);
     const active = await activateSession(pi, ctx);
     if (!active) return;
     await cleanAndNotifyStaleProjectSessions(ctx, active.session.sessionName);
@@ -717,9 +742,12 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_start", async (_event, ctx) => markAgentTurn(ctx, true));
   pi.on("agent_settled", async (_event, ctx) => markAgentTurn(ctx, false));
 
-  if (typeof pi.registerTool === "function") {
-    // Fixed extension configuration (PI_TMUX_AUTO_BG_SECONDS), not a model-facing parameter.
-    const configuredAutoBackgroundSeconds = resolveAutoBackgroundSeconds(process.env);
+  let registeredBashThreshold: number | undefined;
+  // The threshold is extension configuration (env > project/global tmux-task.json > default), not a
+  // model-facing parameter. The tool text names it, so session_start re-registers after loading files.
+  const syncBashTool = (configuredAutoBackgroundSeconds: number) => {
+    if (typeof pi.registerTool !== "function" || registeredBashThreshold === configuredAutoBackgroundSeconds) return;
+    registeredBashThreshold = configuredAutoBackgroundSeconds;
     const autoBackgroundEnabled = configuredAutoBackgroundSeconds > 0;
     pi.registerTool({
       name: "bash",
@@ -747,7 +775,7 @@ export default function (pi: ExtensionAPI) {
         if (params.timeout !== undefined && params.timeout * 1000 > MAX_TIMER_MS) {
           throw new Error(`Invalid timeout: maximum is ${Math.floor(MAX_TIMER_MS / 1000)} seconds`);
         }
-        const backgroundAfterSeconds = resolveAutoBackgroundSeconds(process.env);
+        const backgroundAfterSeconds = currentTmuxTaskConfig().autoBackgroundSeconds;
         const sessionId = sessionIdFor(ctx);
         const sessionName = sessionNameFor(ctx);
         const cwd = ctx.cwd || process.cwd();
@@ -849,7 +877,8 @@ export default function (pi: ExtensionAPI) {
         }
       },
     });
-  }
+  };
+  syncBashTool(currentTmuxTaskConfig().autoBackgroundSeconds);
 
   pi.on("tool_result", async (event, ctx) => {
     if (event.toolName !== "bash" || event.isError) return;

@@ -32,7 +32,7 @@
   "type": "module",
   "scripts": {
     "check": "node --experimental-strip-types ./test/check.mjs",
-    "check:pi-integration": "node --experimental-strip-types ./test/pi-late-start-integration.mjs"
+    "check:pi-integration": "node --experimental-strip-types ./test/pi-late-start-integration.mjs && node --experimental-strip-types ./test/pi-delivery-integration.mjs"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": ">=1.4.0",

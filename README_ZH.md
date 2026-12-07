@@ -18,7 +18,7 @@
 ## 功能
 
 - **后台任务约定**：一个 Pi 对话对应一个 tmux task session，一个逻辑任务对应一个 tmux window。
-- **超时自动转后台**：普通 `bash` 命令运行超过 30 秒（仅可通过环境变量 `PI_TMUX_AUTO_BG_SECONDS` 调整，设为 `0` 关闭；不作为模型可传的工具参数）会自动无缝转入当前会话的 tmux 后台任务，并保留真实 PTY——后续等待输入（如 `[y/N]`、`password:`）仍会触发通知，且可用 `tmux send-keys` 继续交互。
+- **超时自动转后台**：普通 `bash` 命令运行超过 30 秒（可通过 `autoBackgroundSeconds` 或 `PI_TMUX_AUTO_BG_SECONDS` 调整，见[配置](#配置)；设为 `0` 关闭；不作为模型可传的工具参数）会自动无缝转入当前会话的 tmux 后台任务，并保留真实 PTY——后续等待输入（如 `[y/N]`、`password:`）仍会触发通知，且可用 `tmux send-keys` 继续交互。
 - **任务通知**：任务退出、响铃、等待输入或意外消失时，可以通知当前 Pi 对话。
 - **任务查看与管理**：`/tmux-tasks` 可以查看任务、预览输出、清理已退出任务窗口或终止任务。
 - **对话隔离**：不同 Pi 对话使用不同 task session，避免任务串到别的对话。
@@ -91,6 +91,34 @@ Pi · tmux: 5 tasks (1 input?, 1 failed, 2 running, 1 succeeded)
 ```text
 /tmux-tasks kill-all
 ```
+
+## 配置
+
+扩展读取自己的 `tmux-task.json`（不是 Pi 的 `settings.json`），两个位置都可选：
+
+- 全局：`~/.pi/agent/tmux-task.json`（Pi 的 agent 目录，遵循 `PI_CODING_AGENT_DIR`）；
+- 项目：启动 Pi 的目录下的 `.pi/tmux-task.json`。与 Pi 其他项目级配置一样，只有受信任的项目才会读取；未受信任项目中的文件会被忽略并给出警告。
+
+```json
+{
+  "notificationDelivery": "steer",
+  "autoBackgroundSeconds": 60
+}
+```
+
+| 字段 | 环境变量 | 默认值 | 含义 |
+|---|---|---|---|
+| `notificationDelivery` | `PI_TMUX_NOTIFICATION_DELIVERY` | `followUp` | agent 忙碌时任务通知何时送达（见下文）。两种取值都会唤醒空闲的 agent。 |
+| `autoBackgroundSeconds` | `PI_TMUX_AUTO_BG_SECONDS` | `30` | `bash` 调用运行超过多少秒后转入后台任务；`0` 表示关闭。 |
+
+每个字段独立按优先级取值：环境变量 > 项目文件 > 全局文件 > 默认值。缺少字段或内容为 `{}` 时继承下一层。JSON 错误、未知字段或非法取值会给出带文件路径（或变量名）的警告并被忽略，其余有效值照常生效。配置文件在会话启动和 `/reload` 时读取；环境变量在使用时读取。
+
+Pi 正在工作时的通知时机：
+
+- `followUp`：当前 agent 工具链将要结束（没有更多工具调用）时送达。
+- `steer`：当前 assistant 回合的工具批次执行完、下一次模型调用之前送达。不会打断 token 流或正在运行的命令，但 agent 会在任务进行中就看到通知。
+
+不提供 `nextTurn`，因为它不会唤醒 agent。修改时机不会撤回已经排队的通知。
 
 ## 安装
 
