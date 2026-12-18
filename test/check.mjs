@@ -13,7 +13,7 @@ await mkdir(env.PI_CODING_AGENT_DIR);
 const options = { cwd: repo, env, stdio: 'inherit' };
 try {
   execFileSync('bash', ['test/tmux-integration.sh'], options);
-  for (const name of ['context', 'config', 'events', 'stale', 'session-title', 'index-functions', 'tasks-panel-static', 'tasks-overview', 't3-keepalive', 't3-keepalive-lifecycle', 'auto-background', 'poller', 'late-start', 'config-lifecycle']) {
+  for (const name of ['context', 'config', 'events', 'stale', 'session-title', 'index-functions', 'tasks-panel-static', 'tasks-overview', 't3-keepalive', 't3-keepalive-lifecycle', 'auto-background', 'poller', 'late-start', 'config-lifecycle', 'process-env-and-codemode']) {
     execFileSync(process.execPath, ['--experimental-strip-types', `test/${name}.mjs`], options);
   }
   execFileSync(process.execPath, ['--experimental-strip-types', '-e', "import('./src/index.ts')"], options);

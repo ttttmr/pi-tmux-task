@@ -6,6 +6,7 @@ import {
   hasActiveTmuxTasks,
   shouldCleanUpTmuxSessionOnShutdown,
   taskFromStartedOutput,
+  tasksFromStartedOutput,
 } from '../src/index.ts';
 
 const output = 'session=pi-project-hash-aaa\nwindow_id=@12\ntask=api-server\ncwd=/tmp/project\n';
@@ -18,6 +19,37 @@ assert.equal(task.paneStateKnown, false);
 assert.equal(taskFromStartedOutput(output, 'pi-project-hash-bbb'), undefined);
 assert.equal(taskFromStartedOutput('window_id=@13\ntask=legacy\n', 'pi-project-hash-aaa'), undefined);
 assert.equal(taskFromStartedOutput('window_id=@13\ntask=legacy\n')?.windowName, 'legacy');
+
+const multiOutput = [
+  'cwd=/tmp/unrelated',
+  'session=pi-project-hash-aaa',
+  'session_created=true',
+  'window_id=@12',
+  'task=api-server',
+  'cwd=/tmp/project',
+  'extra log line',
+  'session=pi-project-hash-bbb',
+  'window_id=@99',
+  'task=foreign-task',
+  'cwd=/tmp/other',
+  'session=pi-project-hash-aaa',
+  'session_created=false',
+  'window_id=@14',
+  'task=web-dev',
+  'cwd=/tmp/project/web',
+  'session=pi-project-hash-aaa',
+  'window_id=@12',
+  'task=api-server',
+  'cwd=/tmp/project',
+].join('\n');
+const multiTasks = tasksFromStartedOutput(multiOutput, 'pi-project-hash-aaa');
+assert.equal(multiTasks.length, 2);
+assert.equal(multiTasks[0].windowId, '@12');
+assert.equal(multiTasks[0].windowName, 'api-server');
+assert.equal(multiTasks[0].taskCwd, '/tmp/project');
+assert.equal(multiTasks[1].windowId, '@14');
+assert.equal(multiTasks[1].windowName, 'web-dev');
+assert.equal(multiTasks[1].taskCwd, '/tmp/project/web');
 
 assert.equal(firstUserMessageText([]), undefined);
 assert.equal(

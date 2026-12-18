@@ -56,7 +56,7 @@ Where:
 - `project-slug` comes from the basename of `ctx.cwd`, normalized by `src/context.ts`.
 - `session-id` is the full Pi session id from `ctx.sessionManager.getSessionId()`.
 
-`PI_TMUX_SESSION` is the only task-routing variable. The extension injects it into every Pi `bash` tool call:
+`PI_TMUX_SESSION` is the only task-routing variable. The extension publishes it on `process.env` for the active Pi session (restoring prior state on `session_shutdown`) so child runtimes such as `codemode` REPLs inherit it, and also injects it explicitly into every Pi `bash` tool call:
 
 ```bash
 export PI_TMUX_SESSION="<computed-session-name>"
@@ -175,13 +175,13 @@ task=api-server
 cwd=/path/to/project
 ```
 
-### Phase 5 — bash result is processed
+### Phase 5 — launch tool result is processed
 
-**Trigger:** Pi emits `tool_result` for a successful bash call.
+**Trigger:** Pi emits `tool_result` for a successful `bash`, `powershell`, or `codemode` call.
 
 **Key functions:**
 
-- `taskFromStartedOutput(output, expectedSessionName)`
+- `tasksFromStartedOutput(output, expectedSessionName)` (with `taskFromStartedOutput` for single-task compatibility)
 - `registerStartedTask(ctx, startedTask)`
 
 **What happens:**

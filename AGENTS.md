@@ -15,7 +15,7 @@ This repository is a **Pi extension package** for Pi-session-scoped background t
    - Encourage meaningful task naming, reuse of the same task slot on rerun when possible, and follow-up by `window_id` when precise low-level targeting is useful.
 
 2. **Code-level runtime support**
-   - Compute a stable Pi-session-scoped tmux session name and inject it into bash calls as `PI_TMUX_SESSION`.
+   - Compute a stable Pi-session-scoped tmux session name, publish it to `process.env.PI_TMUX_SESSION` for the active session (restored on shutdown, so non-bash runtimes like `codemode` REPLs inherit it), and inject it into bash calls.
    - Provide UI surfaces to inspect and manage tmux task windows.
    - Poll tmux state, diff snapshots into semantic task events, and push plain-text notifications back into the active Pi conversation.
 

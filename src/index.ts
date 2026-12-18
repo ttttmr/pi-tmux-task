@@ -84,6 +84,12 @@ type StaleSessionNoticeState = {
   active: Set<string>;
 };
 
+type ProcessEnvOwnership = {
+  hadOriginal: boolean;
+  originalValue: string | undefined;
+  appliedValue: string;
+};
+
 type RuntimeState = {
   activeSessionId: string | undefined;
   activePoller: TmuxPollerHandle | undefined;
@@ -102,7 +108,12 @@ type RuntimeState = {
   tmuxAvailable: boolean;
   /** Merged global/project `tmux-task.json` values, loaded on session_start; env overrides per use. */
   fileConfig: TmuxTaskConfigLayer;
+  /** Tracks process.env.PI_TMUX_SESSION published for the active session so shutdown restores prior state safely. */
+  processEnvOwnership: ProcessEnvOwnership | undefined;
 };
+
+const TMUX_SESSION_ENV_VAR = "PI_TMUX_SESSION";
+const LAUNCH_CAPABLE_TOOL_NAMES = new Set(["bash", "powershell", "codemode"]);
 
 const RUNTIME_KEY = "__pi_tmux_task_runtime__";
 const runtime = ((globalThis as Record<string, unknown>)[RUNTIME_KEY] ??= {
@@ -115,6 +126,7 @@ const runtime = ((globalThis as Record<string, unknown>)[RUNTIME_KEY] ??= {
   usedStagingSessions: new Set<string>(),
   tmuxAvailable: false,
   fileConfig: {},
+  processEnvOwnership: undefined,
 }) as RuntimeState;
 // A runtime created by an older version of this extension lacks newer fields.
 runtime.agentTurns ??= new Map<string, AgentTurnState>();
@@ -395,13 +407,38 @@ async function pruneDeadTaskWindows(tasks: TmuxTaskSnapshot[]): Promise<Set<stri
   return new Set(results.filter((result) => result.ok).map((result) => result.task.windowId));
 }
 
-export function taskFromStartedOutput(output: string, expectedSessionName?: string): TmuxTaskSnapshot | undefined {
-  const fields = new Map<string, string>();
-  for (const line of output.split(/\r?\n/)) {
-    const match = /^(session|window_id|task|cwd)=(.*)$/.exec(line.trim());
-    if (match) fields.set(match[1], match[2]);
+function applyProcessTmuxSessionEnv(sessionName: string): void {
+  const existing = runtime.processEnvOwnership;
+  if (!existing) {
+    runtime.processEnvOwnership = {
+      hadOriginal: Object.hasOwn(process.env, TMUX_SESSION_ENV_VAR),
+      originalValue: process.env[TMUX_SESSION_ENV_VAR],
+      appliedValue: sessionName,
+    };
+  } else {
+    existing.appliedValue = sessionName;
   }
+  process.env[TMUX_SESSION_ENV_VAR] = sessionName;
+}
 
+function clearProcessTmuxSessionEnv(expectedSessionName?: string): void {
+  const ownership = runtime.processEnvOwnership;
+  if (!ownership) return;
+  if (expectedSessionName !== undefined && ownership.appliedValue !== expectedSessionName) return;
+  if (process.env[TMUX_SESSION_ENV_VAR] === ownership.appliedValue) {
+    if (ownership.hadOriginal && ownership.originalValue !== undefined) {
+      process.env[TMUX_SESSION_ENV_VAR] = ownership.originalValue;
+    } else {
+      delete process.env[TMUX_SESSION_ENV_VAR];
+    }
+  }
+  runtime.processEnvOwnership = undefined;
+}
+
+function startedTaskFromFields(
+  fields: ReadonlyMap<string, string>,
+  expectedSessionName?: string,
+): TmuxTaskSnapshot | undefined {
   if (expectedSessionName && fields.get("session") !== expectedSessionName) return undefined;
 
   const windowId = fields.get("window_id");
@@ -417,6 +454,29 @@ export function taskFromStartedOutput(output: string, expectedSessionName?: stri
     dead: false,
     bell: false,
   };
+}
+
+export function tasksFromStartedOutput(output: string, expectedSessionName?: string): TmuxTaskSnapshot[] {
+  const byWindowId = new Map<string, TmuxTaskSnapshot>();
+  let fields = new Map<string, string>();
+  const flush = () => {
+    const task = startedTaskFromFields(fields, expectedSessionName);
+    if (task) byWindowId.set(task.windowId, task);
+    fields = new Map<string, string>();
+  };
+
+  for (const line of output.split(/\r?\n/)) {
+    const match = /^(session|window_id|task|cwd)=(.*)$/.exec(line.trim());
+    if (!match) continue;
+    if ((match[1] === "session" && fields.size > 0) || fields.has(match[1])) flush();
+    fields.set(match[1], match[2]);
+  }
+  flush();
+  return [...byWindowId.values()];
+}
+
+export function taskFromStartedOutput(output: string, expectedSessionName?: string): TmuxTaskSnapshot | undefined {
+  return tasksFromStartedOutput(output, expectedSessionName).at(-1);
 }
 
 function sessionIdFor(ctx: ExtensionContext): string {
@@ -651,6 +711,7 @@ async function activateSession(pi: ExtensionAPI, ctx: ExtensionContext): Promise
   // Claim the generation before awaiting, so a newer activation or shutdown supersedes this one.
   const generation = runtime.pollGeneration;
   runtime.activeSessionId = session.sessionId;
+  applyProcessTmuxSessionEnv(session.sessionName);
   if (!session.bellHookInstalled) {
     session.bellHookInstalled = await tmuxInstallBellHook(session.sessionName);
   }
@@ -696,6 +757,7 @@ export default function (pi: ExtensionAPI) {
   });
   pi.on("session_start", async (_event, ctx) => {
     connectFooterClick(ctx);
+    applyProcessTmuxSessionEnv(sessionNameFor(ctx));
     const loaded = await loadTmuxTaskFileConfig({ cwd: ctx.cwd, projectTrusted: isProjectTrusted(ctx) });
     runtime.fileConfig = loaded.layer;
     const { config, warnings } = resolveTmuxTaskConfig(runtime.fileConfig, process.env);
@@ -715,6 +777,7 @@ export default function (pi: ExtensionAPI) {
     const sessionName = sessionNameFor(ctx);
 
     stopActivePoller();
+    clearProcessTmuxSessionEnv(event.reason === "quit" ? undefined : sessionName);
     await cleanUpInactiveCurrentSession(sessionName);
     if (runtime.usedStagingSessions.delete(sessionId)) {
       await tmuxKillSession(computeStagingSessionName(sessionId));
@@ -881,18 +944,24 @@ export default function (pi: ExtensionAPI) {
   syncBashTool(currentTmuxTaskConfig().autoBackgroundSeconds);
 
   pi.on("tool_result", async (event, ctx) => {
-    if (event.toolName !== "bash" || event.isError) return;
+    if (!LAUNCH_CAPABLE_TOOL_NAMES.has(event.toolName) || event.isError) return;
     if ((event.details as { backgrounded?: boolean } | undefined)?.backgrounded) return;
     const output = event.content
       .filter((part): part is { type: "text"; text: string } => part.type === "text")
       .map((part) => part.text)
       .join("\n");
     const session = ensureManagedSession(ctx);
-    const startedTask = taskFromStartedOutput(output, session.sessionName);
-    if (!startedTask) return;
+    const startedTasks = tasksFromStartedOutput(output, session.sessionName);
+    if (startedTasks.length === 0) return;
 
     connectFooterClick(ctx);
-    if (!registerStartedTask(ctx, startedTask) && runtime.activeSessionId === session.sessionId) {
+    let needsRefresh = false;
+    for (const startedTask of startedTasks) {
+      if (!registerStartedTask(ctx, startedTask)) {
+        needsRefresh = true;
+      }
+    }
+    if (needsRefresh && runtime.activeSessionId === session.sessionId) {
       // Discover genuine reruns from tmux without rolling back the diff baseline.
       const generation = runtime.pollGeneration;
       const isCurrent = () =>
